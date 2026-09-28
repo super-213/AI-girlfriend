@@ -74,7 +74,7 @@ Computer Use 的长期目标是形成“观察当前界面 → 判断下一步 �
 - 🧾 **命令执行管道**：模型可生成命令，客户端二次确认并执行安全命令
 - 🧩 **结构化控制 API**：通过 `PetControlService` 提供 sendMessage、switchCharacter、runAutomation、updateSettings、importSkill 等稳定 Swift API
 - 📝 **审计日志**：控制服务记录动作来源、请求 ID、执行状态和错误信息，便于追踪外部 Agent 行为
-- 🎵 **音乐搜索**：识别关键词后打开 Apple Music 搜索
+- 🎵 **音乐请求**：未命中 MP3 触发器时交给 Agent，可由已导入的 Skill 处理
 - 💾 **数据持久化**：普通配置使用 `@AppStorage + UserDefaults`，API Key 使用 macOS Keychain
 - 🧰 **快捷入口**：右键快捷菜单、双击完整对话、Dock + 菜单栏入口
 - ⏰ **自动交互**：随机间隔（270-330 秒）自动播放动作和消息
@@ -152,9 +152,9 @@ Computer Use 的长期目标是形成“观察当前界面 → 判断下一步 �
 - 命令结果以结构化 `tool message` 回注给模型
 - 本地自用版本不启用 App Sandbox，因此 Shell 子进程可以访问 Homebrew 等外部可执行文件
 
-### 7. 音乐搜索
-- 检测“我想听 / 播放 / 来一首”等关键词
-- 自动打开 `music://` 或 Web 版 Apple Music 搜索
+### 7. 音乐请求
+- 用户配置的 MP3 触发器优先执行；未命中触发器的请求进入 Agent
+- 不再按“我想听 / 播放 / 来一首”等关键词直接打开 Apple Music 搜索；可使用已导入的 Skill 指导 Agent 操作音乐 App
 
 ### 8. 机器可调用控制服务
 - `PetControlService` 是应用内部唯一的稳定控制面
@@ -373,7 +373,6 @@ PetControlService
 │   │   ├── Services/
 │   │   │   ├── APIManager.swift
 │   │   │   ├── PetControlService.swift
-│   │   │   ├── MusicPlayerService.swift
 │   │   │   ├── PetAssetResolver.swift
 │   │   │   └── TriggerDispatcher.swift
 │   │   ├── Window/
@@ -542,7 +541,6 @@ apiKey: "ollama" // 本地模式通常不会校验
 ### Service 层
 - **APIManager.swift**：多 Provider 请求构建、流式解析、system prompt 增强注入
 - **PetControlService.swift**：机器可调用控制面，定义结构化请求/响应、错误码、动作路由和审计日志
-- **MusicPlayerService.swift**：歌曲关键词提取与 Apple Music 跳转
 - **GIFDurationCalculator.swift**：GIF/APNG 实际播放时长计算
 - **PetAssetResolver.swift**：状态素材轮换、交互素材和统一回退链
 

@@ -260,9 +260,7 @@ final class PetViewBackend: ObservableObject {
                     self.activeRequestID = nil
                     self.activeRequestKind = nil
                 case .noEnabledTriggers, .notMatched:
-                    if !self.tryLegacyAppleMusicFallback(trimmedInput, runID: runID) {
-                        self.continueChatProcessing(trimmedInput, runID: runID)
-                    }
+                    self.continueChatProcessing(trimmedInput, runID: runID)
                 }
             }
         )
@@ -654,18 +652,6 @@ final class PetViewBackend: ObservableObject {
         clearPetConversationState()
         streamedResponse = "桌宠会话已在完整模式中删除。"
         revealOutputBox(autoHideAfter: 6)
-    }
-
-    private func tryLegacyAppleMusicFallback(_ input: String, runID: UUID) -> Bool {
-        guard input.contains("我想听") || input.contains("播放") || input.contains("来一首") else {
-            return false
-        }
-        stateCoordinator.send(.audioStarted(runID))
-        streamedResponse = MusicPlayerService.playSong(named: MusicPlayerService.extractSongName(from: input))
-        revealOutputBox(autoHideAfter: 10)
-        stateCoordinator.send(.audioCompleted(runID))
-        activeRequestID = nil
-        return true
     }
 
     private func bindState() {
