@@ -63,5 +63,35 @@ let matchaDandan = PetCharacter(
     ]
 )
 
-/// 所有可用的内置角色列表
-let availableCharacters: [PetCharacter] = [puppetBear, matchaDandan]
+/// 内置素材的单项替换记录。保留原始角色定义，应用更新时仍能获得新增状态。
+enum BuiltInAssetOverrides {
+    static let storageKey = "builtInAssetOverrides"
+
+    static func load(defaults: UserDefaults = .standard) -> [String: PetAnimationAsset] {
+        guard let data = defaults.data(forKey: storageKey),
+              let overrides = try? JSONDecoder().decode([String: PetAnimationAsset].self, from: data) else {
+            return [:]
+        }
+        return overrides
+    }
+
+    static func save(_ overrides: [String: PetAnimationAsset], defaults: UserDefaults = .standard) {
+        guard let data = try? JSONEncoder().encode(overrides) else { return }
+        defaults.set(data, forKey: storageKey)
+    }
+
+    static func applying(_ overrides: [String: PetAnimationAsset], to character: PetCharacter) -> PetCharacter {
+        var character = character
+        character.assetsByState = character.assetsByState.mapValues { assets in
+            assets.map { overrides[$0.id] ?? $0 }
+        }
+        character.interactionAssets = character.interactionAssets.map { overrides[$0.id] ?? $0 }
+        return character
+    }
+}
+
+/// 所有可用的内置角色列表，包括用户保存的单项素材替换。
+var availableCharacters: [PetCharacter] {
+    let overrides = BuiltInAssetOverrides.load()
+    return [puppetBear, matchaDandan].map { BuiltInAssetOverrides.applying(overrides, to: $0) }
+}

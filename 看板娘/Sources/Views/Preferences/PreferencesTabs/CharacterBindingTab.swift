@@ -33,7 +33,11 @@ struct CharacterBindingTab: View {
     let onCharacterChange: (Int) -> Void
     let onImport: (URL?, URL?, String) -> Bool
     let onDelete: (Int) -> Void
-    let onConfigure: (Int) -> Void
+    let onAddAsset: (Int, PetActivityState) -> Void
+    let onRemoveAsset: (Int, PetActivityState, String) -> Void
+    let onReplaceAsset: (String, PetActivityState?, String) -> Void
+    let onRestoreBuiltInAsset: (String, String) -> Void
+    let overriddenAssetIDs: Set<String>
 
     @Binding var showImportError: Bool
     @Binding var importErrorMessage: String
@@ -243,8 +247,18 @@ struct CharacterBindingTab: View {
                         CharacterAssetsSettingsPane(
                             character: character,
                             isCustom: customIndex(for: character) != nil,
-                            onConfigure: customIndex(for: character).map { index in
-                                { onConfigure(index) }
+                            overriddenAssetIDs: overriddenAssetIDs,
+                            onAdd: customIndex(for: character).map { index in
+                                { state in onAddAsset(index, state) }
+                            },
+                            onRemove: customIndex(for: character).map { index in
+                                { state, assetID in onRemoveAsset(index, state, assetID) }
+                            },
+                            onReplace: { state, assetID in
+                                onReplaceAsset(character.id, state, assetID)
+                            },
+                            onRestore: { assetID in
+                                onRestoreBuiltInAsset(character.id, assetID)
                             }
                         )
                     }
@@ -439,65 +453,94 @@ private struct CharacterConversationSettingsPane: View {
 private struct CharacterAssetsSettingsPane: View {
     let character: PetCharacter
     let isCustom: Bool
-    let onConfigure: (() -> Void)?
+    let overriddenAssetIDs: Set<String>
+    let onAdd: ((PetActivityState) -> Void)?
+    let onRemove: ((PetActivityState, String) -> Void)?
+    let onReplace: (PetActivityState?, String) -> Void
+    let onRestore: (String) -> Void
 
     var body: some View {
         ScrollView {
-            VStack(spacing: DesignSpacing.xl) {
-                CharacterThumbnail(character: character, size: 150, cornerRadius: 20, showsBackground: true)
-
-                VStack(spacing: DesignSpacing.xs) {
-                    Text("状态素材")
-                        .font(.title3.weight(.semibold))
-                    Text(isCustom
-                         ? "为站立、工作、思考等状态配置不同素材。"
-                         : "内置角色的状态素材由应用提供，不能在此修改。")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
+            VStack(alignment: .leading, spacing: DesignSpacing.xl) {
+                ForEach(PetActivityState.allCases) { state in
+                    assetSection(state: state)
                 }
 
-                HStack(spacing: 0) {
-                    assetMetric(value: "\(configuredStateCount)", label: "已配置状态")
-                    Divider().frame(height: 34)
-                    assetMetric(value: "\(totalAssetCount)", label: "状态素材")
-                    Divider().frame(height: 34)
-                    assetMetric(value: character.interactionAssets.isEmpty ? "无" : "有", label: "互动素材")
-                }
-                .padding(.vertical, DesignSpacing.md)
-                .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                assetSection(state: nil)
+            }
+            .frame(maxWidth: 700, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+            .padding(DesignSpacing.xl)
+        }
+    }
 
-                if let onConfigure {
-                    Button(action: onConfigure) {
-                        Label("编辑状态素材", systemImage: "photo.on.rectangle.angled")
-                            .frame(minWidth: 180)
+    private func assetSection(state: PetActivityState?) -> some View {
+        let assets = state.flatMap { character.assetsByState[$0] } ?? character.interactionAssets
+        return VStack(alignment: .leading, spacing: DesignSpacing.sm) {
+            HStack {
+                Label(state?.displayName ?? "互动动作", systemImage: state?.systemImage ?? "hand.tap.fill")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                if let state, let onAdd {
+                    Button { onAdd(state) } label: {
+                        Label("添加素材", systemImage: "plus")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
+                    .buttonStyle(.borderless)
                 }
             }
-            .frame(maxWidth: 500)
+
+            if assets.isEmpty {
+                Text(state == .idle ? "暂无待命素材" : "未配置，使用回退素材")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, DesignSpacing.sm)
+            } else {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 145), spacing: DesignSpacing.sm)], spacing: DesignSpacing.sm) {
+                    ForEach(assets) { asset in
+                        assetTile(asset, state: state, assetCount: assets.count)
+                    }
+                }
+            }
+        }
+        .padding(DesignSpacing.md)
+        .background(Color.secondary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func assetTile(_ asset: PetAnimationAsset, state: PetActivityState?, assetCount: Int) -> some View {
+        VStack(alignment: .leading, spacing: DesignSpacing.sm) {
+            Group {
+                if let image = characterPreviewImage(location: asset.location) {
+                    Image(nsImage: image).resizable().scaledToFit()
+                } else {
+                    Image(systemName: "photo.badge.exclamationmark").foregroundStyle(.secondary)
+                }
+            }
             .frame(maxWidth: .infinity)
-            .padding(DesignSpacing.xxl)
+            .frame(height: 90)
+            .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
+
+            Text(URL(fileURLWithPath: asset.location).lastPathComponent)
+                .font(.caption2)
+                .lineLimit(2)
+                .help(asset.location)
+
+            HStack(spacing: DesignSpacing.sm) {
+                Button("替换") { onReplace(state, asset.id) }
+                if isCustom, let state, let onRemove,
+                   !(state == .idle && assetCount == 1) {
+                    Button("移除", role: .destructive) { onRemove(state, asset.id) }
+                }
+                if !isCustom && overriddenAssetIDs.contains(asset.id) {
+                    Button("恢复默认") { onRestore(asset.id) }
+                }
+            }
+            .font(.caption)
+            .buttonStyle(.borderless)
         }
+        .padding(DesignSpacing.sm)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("\(state?.displayName ?? "互动动作")素材：\(URL(fileURLWithPath: asset.location).lastPathComponent)")
     }
 
-    private func assetMetric(value: String, label: String) -> some View {
-        VStack(spacing: DesignSpacing.xs) {
-            Text(value)
-                .font(.headline.monospacedDigit())
-            Text(label)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: .infinity)
-    }
-
-    private var configuredStateCount: Int {
-        character.assetsByState.values.filter { !$0.isEmpty }.count
-    }
-
-    private var totalAssetCount: Int {
-        character.assetsByState.values.reduce(0) { $0 + $1.count }
-    }
 }

@@ -412,7 +412,7 @@ struct CharacterThumbnail: View {
     }
 }
 
-private func characterPreviewImage(location: String) -> NSImage? {
+func characterPreviewImage(location: String) -> NSImage? {
     if location.hasPrefix("/") {
         return NSImage(contentsOfFile: location)
     }

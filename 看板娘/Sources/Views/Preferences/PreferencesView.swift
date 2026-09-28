@@ -31,7 +31,6 @@ struct PreferencesView: View {
     @State private var originalPetContentScale = Double(PetWindowController.shared.contentScale)
     
     @Environment(\.presentationMode) var presentationMode
-    @State private var editingCharacterIndex: Int?
     @State private var modelConfigurations: [ModelConfiguration] = []
     @State private var originalModelConfigurations: [ModelConfiguration] = []
     @State private var selectedModelConfigurationID = ""
@@ -107,21 +106,6 @@ struct PreferencesView: View {
             Button("知道了", role: .cancel) { }
         } message: {
             Text("旧版角色索引已按当前设置清除，原素材文件仍保留在应用支持目录。请使用新格式重新导入。")
-        }
-        .sheet(isPresented: Binding(
-            get: { editingCharacterIndex != nil },
-            set: { if !$0 { editingCharacterIndex = nil } }
-        )) {
-            if let index = editingCharacterIndex, backend.customCharacters.indices.contains(index) {
-                CharacterStateAssetsEditor(
-                    character: backend.customCharacters[index],
-                    onAdd: { state in showStateAssetPanel(characterIndex: index, state: state) },
-                    onRemove: { state, assetID in
-                        backend.removeStateAsset(fromCharacterAt: index, state: state, assetID: assetID)
-                    },
-                    onClose: { editingCharacterIndex = nil }
-                )
-            }
         }
     }
 }
@@ -211,7 +195,17 @@ extension PreferencesView {
                     backend.importGIF(normalGif: idleURL, clickGif: interactionURL, name: name)
                 },
                 onDelete: deleteCustomCharacter,
-                onConfigure: { editingCharacterIndex = $0 },
+                onAddAsset: { index, state in showStateAssetPanel(characterIndex: index, state: state) },
+                onRemoveAsset: { index, state, assetID in
+                    backend.removeStateAsset(fromCharacterAt: index, state: state, assetID: assetID)
+                },
+                onReplaceAsset: { characterID, state, assetID in
+                    showAssetReplacementPanel(characterID: characterID, state: state, assetID: assetID)
+                },
+                onRestoreBuiltInAsset: { characterID, assetID in
+                    backend.restoreBuiltInAsset(characterID: characterID, assetID: assetID)
+                },
+                overriddenAssetIDs: Set(backend.builtInAssetOverrides.keys),
                 showImportError: $backend.showImportError,
                 importErrorMessage: $backend.importErrorMessage
             )
@@ -529,6 +523,24 @@ extension PreferencesView {
 // MARK: - 角色状态素材
 
 extension PreferencesView {
+    private func showAssetReplacementPanel(characterID: String, state: PetActivityState?, assetID: String) {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowedContentTypes = [.gif, .animatedPNG, .png, .jpeg]
+        panel.message = "为“\(state?.displayName ?? "互动动作")”选择替换素材"
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            _ = backend.replaceCharacterAsset(
+                characterID: characterID,
+                state: state,
+                assetID: assetID,
+                sourceURL: url
+            )
+        }
+    }
+
     private func showStateAssetPanel(characterIndex: Int, state: PetActivityState) {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = false

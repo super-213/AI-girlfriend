@@ -41,6 +41,8 @@ final class PreferencesViewBackend: ObservableObject {
     
     /// 自定义角色列表
     @Published var customCharacters: [PetCharacter] = []
+
+    @Published private(set) var builtInAssetOverrides: [String: PetAnimationAsset] = BuiltInAssetOverrides.load()
     
     /// 是否显示导入错误
     @Published var showImportError: Bool = false
@@ -235,11 +237,90 @@ final class PreferencesViewBackend: ObservableObject {
         let removed = assets.remove(at: assetIndex)
         if state == .idle && assets.isEmpty { return }
         customCharacters[index].assetsByState[state] = assets
-        if removed.location.hasPrefix("/") { try? FileManager.default.removeItem(atPath: removed.location) }
+        removeAssetFileIfUnused(removed.location, in: customCharacters[index])
         saveCustomCharacters()
         if petViewBackend.currentCharacter.id == customCharacters[index].id {
             petViewBackend.switchToCharacter(customCharacters[index])
         }
+    }
+
+    /// 替换一份状态或互动素材，保持原素材 ID 和播放设置不变。
+    func replaceCharacterAsset(characterID: String, state: PetActivityState?, assetID: String, sourceURL: URL) -> Bool {
+        let customIndex = customCharacters.firstIndex(where: { $0.id == characterID })
+        let character = customIndex.map { customCharacters[$0] }
+            ?? availableCharacters.first(where: { $0.id == characterID })
+        guard let character else { return false }
+        let assets = state.flatMap { character.assetsByState[$0] } ?? character.interactionAssets
+        guard let previous = assets.first(where: { $0.id == assetID }) else { return false }
+
+        do {
+            var replacement = try copyCharacterAsset(
+                from: sourceURL,
+                nameHint: "\(character.name)-\(state?.rawValue ?? "interaction")",
+                loop: previous.loop
+            )
+            replacement = PetAnimationAsset(
+                id: previous.id,
+                location: replacement.location,
+                type: replacement.type,
+                loop: previous.loop,
+                weight: previous.weight,
+                preferredDuration: previous.preferredDuration
+            )
+            if let customIndex {
+                if let state {
+                    guard let assetIndex = customCharacters[customIndex].assetsByState[state]?
+                        .firstIndex(where: { $0.id == assetID }) else { return false }
+                    customCharacters[customIndex].assetsByState[state]?[assetIndex] = replacement
+                } else {
+                    guard let assetIndex = customCharacters[customIndex].interactionAssets
+                        .firstIndex(where: { $0.id == assetID }) else { return false }
+                    customCharacters[customIndex].interactionAssets[assetIndex] = replacement
+                }
+                saveCustomCharacters()
+                removeAssetFileIfUnused(previous.location, in: customCharacters[customIndex])
+                refreshCurrentCharacter(customCharacters[customIndex])
+            } else {
+                builtInAssetOverrides[assetID] = replacement
+                BuiltInAssetOverrides.save(builtInAssetOverrides)
+                if previous.location.hasPrefix("/") {
+                    try? FileManager.default.removeItem(atPath: previous.location)
+                }
+                if let updated = availableCharacters.first(where: { $0.id == characterID }) {
+                    refreshCurrentCharacter(updated)
+                }
+            }
+            return true
+        } catch {
+            importErrorMessage = "素材替换失败：\(error.localizedDescription)"
+            showImportError = true
+            return false
+        }
+    }
+
+    func restoreBuiltInAsset(characterID: String, assetID: String) {
+        guard let previous = builtInAssetOverrides.removeValue(forKey: assetID) else { return }
+        BuiltInAssetOverrides.save(builtInAssetOverrides)
+        if previous.location.hasPrefix("/") {
+            try? FileManager.default.removeItem(atPath: previous.location)
+        }
+        if let updated = availableCharacters.first(where: { $0.id == characterID }) {
+            refreshCurrentCharacter(updated)
+        }
+    }
+
+    private func refreshCurrentCharacter(_ character: PetCharacter) {
+        if petViewBackend.currentCharacter.id == character.id {
+            petViewBackend.switchToCharacter(character)
+        }
+    }
+
+    private func removeAssetFileIfUnused(_ location: String, in character: PetCharacter) {
+        guard location.hasPrefix("/") else { return }
+        let locations = character.assetsByState.values.flatMap { $0 }.map(\.location)
+            + character.interactionAssets.map(\.location)
+        guard !locations.contains(location) else { return }
+        try? FileManager.default.removeItem(atPath: location)
     }
 
     private func copyCharacterAsset(from sourceURL: URL, nameHint: String, loop: Bool = true) throws -> PetAnimationAsset {
