@@ -166,27 +166,6 @@ struct SkillsSettingsTab: View {
                 .padding(.horizontal, DesignSpacing.sm)
                 .padding(.bottom, DesignSpacing.md)
             }
-
-            Divider()
-
-            HStack(spacing: DesignSpacing.sm) {
-                Button {
-                    isShowingCreateSheet = true
-                } label: {
-                    Label("新建", systemImage: "plus")
-                        .frame(maxWidth: .infinity)
-                }
-                .help("新建一个包含 SKILL.md 的标准技能目录")
-
-                Button(action: onImportSkills) {
-                    Label("导入", systemImage: "square.and.arrow.down")
-                        .frame(maxWidth: .infinity)
-                }
-                .help("导入标准技能目录或兼容的 Markdown 文件")
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .padding(DesignSpacing.md)
         }
         .background {
             if reduceTransparency {
