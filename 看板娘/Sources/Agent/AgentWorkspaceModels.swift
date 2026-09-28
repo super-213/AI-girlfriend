@@ -167,6 +167,7 @@ struct AgentToolAuditEntry: Identifiable, Codable, Equatable {
 @MainActor
 final class AgentToolAuditStore: ObservableObject {
     static let shared = AgentToolAuditStore()
+    static let maxEntries = 50
     @Published private(set) var entries: [AgentToolAuditEntry]
     private let defaults: UserDefaults
 
@@ -174,7 +175,11 @@ final class AgentToolAuditStore: ObservableObject {
         self.defaults = defaults
         if let data = defaults.data(forKey: AgentWorkspaceSettings.auditEntriesKey),
            let decoded = try? JSONDecoder().decode([AgentToolAuditEntry].self, from: data) {
-            entries = decoded
+            entries = Array(decoded.prefix(Self.maxEntries))
+            if decoded.count > Self.maxEntries {
+                // Migrate older stores that retained more audit records.
+                persist()
+            }
         } else {
             entries = []
         }
@@ -192,7 +197,7 @@ final class AgentToolAuditStore: ObservableObject {
             status: status,
             detail: detail
         ), at: 0)
-        entries = Array(entries.prefix(300))
+        entries = Array(entries.prefix(Self.maxEntries))
         persist()
     }
 

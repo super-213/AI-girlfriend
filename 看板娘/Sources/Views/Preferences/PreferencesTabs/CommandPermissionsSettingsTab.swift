@@ -18,6 +18,23 @@ struct CommandPermissionsSettingsTab: View {
     @StateObject private var auditStore = AgentToolAuditStore.shared
     @StateObject private var systemPermissions = SystemPermissionCenter()
     @State private var showAllowAllConfirmation = false
+    @State private var auditPage = 0
+
+    private let auditPageSize = 10
+    private let auditRowHeight: CGFloat = 44
+    private let auditRowSpacing: CGFloat = 4
+
+    private var auditPageCount: Int {
+        max(1, (auditStore.entries.count + auditPageSize - 1) / auditPageSize)
+    }
+
+    private var currentAuditPage: Int {
+        min(auditPage, auditPageCount - 1)
+    }
+
+    private var visibleAuditEntries: [AgentToolAuditEntry] {
+        Array(auditStore.entries.dropFirst(currentAuditPage * auditPageSize).prefix(auditPageSize))
+    }
 
     private var selectedMode: CommandPermissionMode {
         CommandPermissionMode(rawValue: storedMode) ?? CommandPermissionStorage.defaultMode
@@ -189,33 +206,81 @@ struct CommandPermissionsSettingsTab: View {
     private var auditCard: some View {
         CommandPermissionCard(title: "工具审计", systemImage: "checklist.checked") {
             HStack {
-                Text("记录最近的工具请求、批准与结果，无需在对话里持续展示。")
+                Text("最多保留最近 50 条工具请求、批准与结果。")
                     .font(.system(size: 12)).foregroundStyle(.secondary)
                 Spacer()
-                Button("清空", role: .destructive) { auditStore.clear() }
+                Button("清空", role: .destructive) {
+                    auditStore.clear()
+                    auditPage = 0
+                }
                     .disabled(auditStore.entries.isEmpty)
             }
-            if auditStore.entries.isEmpty {
-                Text("暂无记录").font(.system(size: 11)).foregroundStyle(.tertiary)
-            } else {
-                VStack(spacing: 8) {
-                    ForEach(auditStore.entries.prefix(30)) { entry in
-                        HStack(alignment: .top, spacing: 8) {
-                            Circle()
-                                .fill(entry.status == .failed ? Color.red : (entry.status == .succeeded ? Color.green : Color.secondary))
-                                .frame(width: 7, height: 7).padding(.top, 5)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("\(entry.toolName) · \(entry.status.title)").font(.system(size: 11, weight: .semibold))
-                                Text(entry.summary).font(.system(size: 10.5)).foregroundStyle(.secondary).lineLimit(2)
-                            }
-                            Spacer()
-                            Text(entry.createdAt.formatted(date: .abbreviated, time: .shortened))
-                                .font(.system(size: 9.5)).foregroundStyle(.tertiary)
+
+            Group {
+                if auditStore.entries.isEmpty {
+                    Text("暂无记录")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.tertiary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    VStack(spacing: auditRowSpacing) {
+                        ForEach(visibleAuditEntries) { entry in
+                            auditRow(entry)
                         }
+                        Spacer(minLength: 0)
                     }
                 }
             }
+            .frame(height: CGFloat(auditPageSize) * auditRowHeight + CGFloat(auditPageSize - 1) * auditRowSpacing)
+
+            HStack {
+                Text("共 \(auditStore.entries.count) 条")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    auditPage = currentAuditPage - 1
+                } label: {
+                    Label("上一页", systemImage: "chevron.left")
+                }
+                .disabled(currentAuditPage == 0)
+                Text("\(currentAuditPage + 1) / \(auditPageCount)")
+                    .font(.system(size: 11, design: .monospaced))
+                    .frame(minWidth: 40)
+                    .accessibilityLabel("第 \(currentAuditPage + 1) 页，共 \(auditPageCount) 页")
+                Button {
+                    auditPage = currentAuditPage + 1
+                } label: {
+                    Label("下一页", systemImage: "chevron.right")
+                }
+                .disabled(currentAuditPage >= auditPageCount - 1)
+            }
+            .controlSize(.small)
         }
+    }
+
+    private func auditRow(_ entry: AgentToolAuditEntry) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Circle()
+                .fill(entry.status == .failed ? Color.red : (entry.status == .succeeded ? Color.green : Color.secondary))
+                .frame(width: 7, height: 7)
+                .padding(.top, 5)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(entry.toolName) · \(entry.status.title)")
+                    .font(.system(size: 11, weight: .semibold))
+                    .lineLimit(1)
+                Text(entry.summary)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            Text(entry.createdAt.formatted(date: .abbreviated, time: .shortened))
+                .font(.system(size: 9.5))
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+        }
+        .frame(height: auditRowHeight, alignment: .top)
     }
 
     private func chooseAuthorizedDirectory() {

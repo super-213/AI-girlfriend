@@ -61,3 +61,35 @@ struct CommandPermissionPolicyTests {
         body(defaults)
     }
 }
+
+@MainActor
+struct ToolAuditStoreTests {
+    @Test
+    func keepsOnlyTheNewestFiftyRecordsIncludingLegacyData() throws {
+        let suiteName = "ToolAuditStoreTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let oldEntries = (0..<55).map { index in
+            AgentToolAuditEntry(toolName: "tool-\(index)", summary: "request", status: .succeeded)
+        }
+        defaults.set(try JSONEncoder().encode(oldEntries), forKey: AgentWorkspaceSettings.auditEntriesKey)
+
+        let store = AgentToolAuditStore(defaults: defaults)
+        #expect(store.entries.count == 50)
+        #expect(store.entries.first?.toolName == "tool-0")
+        #expect(store.entries.last?.toolName == "tool-49")
+        let migratedData = try #require(defaults.data(forKey: AgentWorkspaceSettings.auditEntriesKey))
+        let migratedEntries = try JSONDecoder().decode([AgentToolAuditEntry].self, from: migratedData)
+        #expect(migratedEntries == store.entries)
+
+        store.record(toolName: "newest", summary: "request", status: .running)
+        #expect(store.entries.count == 50)
+        #expect(store.entries.first?.toolName == "newest")
+        #expect(store.entries.last?.toolName == "tool-48")
+
+        let savedData = try #require(defaults.data(forKey: AgentWorkspaceSettings.auditEntriesKey))
+        let savedEntries = try JSONDecoder().decode([AgentToolAuditEntry].self, from: savedData)
+        #expect(savedEntries == store.entries)
+    }
+}
