@@ -7,16 +7,26 @@
 
 import Foundation
 
-enum TriggerActionType: String, Codable, CaseIterable, Identifiable {
-    case playAudio
+struct TriggerActionType: RawRepresentable, Codable, Hashable, Identifiable {
+    let rawValue: String
+
+    init(rawValue: String) { self.rawValue = rawValue }
+
+    static let playAudio = TriggerActionType(rawValue: "playAudio")
 
     var id: String { rawValue }
 
-    var title: String {
-        switch self {
-        case .playAudio:
-            return "播放音频"
-        }
+    @MainActor var title: String {
+        TriggerActionRegistry.shared.module(for: self)?.title ?? "未安装的动作"
+    }
+
+    init(from decoder: Decoder) throws {
+        rawValue = try decoder.singleValueContainer().decode(String.self)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
     }
 }
 
@@ -28,7 +38,6 @@ enum TriggerMatchType: String, Codable {
 enum TriggerRuntimeStatus: String, Codable, CaseIterable {
     case disabled
     case idle
-    case recognizing
     case triggered
     case executing
     case succeeded
@@ -39,7 +48,6 @@ enum TriggerRuntimeStatus: String, Codable, CaseIterable {
         switch self {
         case .disabled: return "未启用"
         case .idle: return "待触发"
-        case .recognizing: return "识别中"
         case .triggered: return "已触发"
         case .executing: return "执行中"
         case .succeeded: return "执行成功"
@@ -54,6 +62,36 @@ struct TriggerActionConfiguration: Codable, Equatable {
     var audioBookmarkData: Data?
     var audioFileName: String?
     var audioFilePath: String?
+    /// Opaque Codable payload owned by the selected module. The MP3 fields
+    /// remain for configurations saved before the module system existed.
+    var payload: Data?
+
+    init(
+        type: TriggerActionType,
+        audioBookmarkData: Data? = nil,
+        audioFileName: String? = nil,
+        audioFilePath: String? = nil,
+        payload: Data? = nil
+    ) {
+        self.type = type
+        self.audioBookmarkData = audioBookmarkData
+        self.audioFileName = audioFileName
+        self.audioFilePath = audioFilePath
+        self.payload = payload
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case type, audioBookmarkData, audioFileName, audioFilePath, payload
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        type = try container.decode(TriggerActionType.self, forKey: .type)
+        audioBookmarkData = try container.decodeIfPresent(Data.self, forKey: .audioBookmarkData)
+        audioFileName = try container.decodeIfPresent(String.self, forKey: .audioFileName)
+        audioFilePath = try container.decodeIfPresent(String.self, forKey: .audioFilePath)
+        payload = try container.decodeIfPresent(Data.self, forKey: .payload)
+    }
 
     static let defaultMP3 = TriggerActionConfiguration(
         type: .playAudio,
@@ -68,10 +106,8 @@ struct TriggerDefinition: Codable, Identifiable, Equatable {
     var title: String
     var isEnabled: Bool
     var inputDescription: String
-    var startKeyword: String
     var action: TriggerActionConfiguration
     var stopInputDescription: String
-    var stopKeyword: String
     var createdAt: Date
     var updatedAt: Date
 
@@ -80,11 +116,8 @@ struct TriggerDefinition: Codable, Identifiable, Equatable {
         return trimmed.isEmpty ? "未命名触发器" : trimmed
     }
 
-    var hasRunnableAction: Bool {
-        switch action.type {
-        case .playAudio:
-            return action.audioBookmarkData != nil
-        }
+    @MainActor var hasRunnableAction: Bool {
+        TriggerActionRegistry.shared.module(for: action.type)?.isConfigured(action) == true
     }
 
     static func makeDefault(now: Date = Date()) -> TriggerDefinition {
@@ -94,17 +127,11 @@ struct TriggerDefinition: Codable, Identifiable, Equatable {
             title: "新的触发器",
             isEnabled: true,
             inputDescription: "",
-            startKeyword: Self.keyword(prefix: "TRIGGER_PLAY_MP3", id: id),
             action: .defaultMP3,
             stopInputDescription: "识别用户是否想暂停、停止、终止、取消当前音频播放。",
-            stopKeyword: Self.keyword(prefix: "TRIGGER_STOP_MP3", id: id),
             createdAt: now,
             updatedAt: now
         )
-    }
-
-    private static func keyword(prefix: String, id: UUID) -> String {
-        "\(prefix)_\(id.uuidString.prefix(8).uppercased())"
     }
 }
 
@@ -136,13 +163,6 @@ struct TriggerRuntimeState: Codable, Equatable {
             lastErrorMessage: nil
         )
     }
-}
-
-struct TriggerRecognitionResult: Decodable, Equatable {
-    var matched: Bool
-    var triggerId: UUID?
-    var keyword: String?
-    var type: TriggerMatchType?
 }
 
 enum TriggerStorageKeys {

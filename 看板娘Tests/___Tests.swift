@@ -141,7 +141,7 @@ struct AgentFoundationTests {
     func standardRegistryExposesCoreAndAppTools() {
         let registry = AgentToolRegistry.standard()
         let names = Set(registry.definitions.map(\.name))
-        #expect(registry.allTypedTools.count == 32)
+        #expect(registry.allTypedTools.count == 34)
         #expect(registry.allTypedTools.count == registry.definitions.count)
         #expect(registry.allTypedTools.allSatisfy { $0.argumentBoundary == .codable })
         #expect(Set(registry.allTypedTools.map(\.definition.name)) == names)
@@ -166,6 +166,8 @@ struct AgentFoundationTests {
         #expect(names.contains("run_command"))
         #expect(names.contains("switch_pet_character"))
         #expect(names.contains("run_automation"))
+        #expect(names.contains("list_configured_actions"))
+        #expect(names.contains("run_configured_action"))
     }
 
     @Test

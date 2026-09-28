@@ -16,7 +16,7 @@ struct AutomaticExecutionSettingsTab: View {
 
     private enum Workspace: String, CaseIterable, Identifiable {
         case schedules = "计划任务"
-        case triggers = "意图触发"
+        case triggers = "自定义工具"
 
         var id: String { rawValue }
     }
@@ -27,7 +27,7 @@ struct AutomaticExecutionSettingsTab: View {
                 VStack(alignment: .leading, spacing: DesignSpacing.xs) {
                     Text("自动执行")
                         .font(.title2.weight(.semibold))
-                    Text("按计划运行提示词，或根据用户意图触发动作。")
+                    Text("按计划运行提示词，或配置 Agent 可调用的动作。")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
@@ -203,7 +203,7 @@ struct AutomationSettingsTab: View {
 
                     Picker("运行内容", selection: $draft.runMode) {
                         Text("发送提示词").tag(AutomationRunMode.prompt)
-                        Text("运行触发器").tag(AutomationRunMode.trigger)
+                        Text("运行自定义工具").tag(AutomationRunMode.trigger)
                     }
                     .pickerStyle(.segmented)
 
@@ -234,7 +234,7 @@ struct AutomationSettingsTab: View {
                                         .fill(DesignColors.surfaceLight)
                                 )
                         } else {
-                            Picker("触发器", selection: $draft.triggerIDString) {
+                            Picker("自定义工具", selection: $draft.triggerIDString) {
                                 Text("选择触发器").tag("")
                                 ForEach(runnableTriggers) { trigger in
                                     Text(trigger.normalizedTitle).tag(trigger.id.uuidString)
@@ -409,9 +409,9 @@ private struct AutomationRow: View {
 
         if let triggerTitle {
             if let nextRunAt = automation.nextRunAt {
-                return "运行触发器：\(triggerTitle) · \(nextRunAt.formatted(date: .abbreviated, time: .shortened))"
+                return "运行自定义工具：\(triggerTitle) · \(nextRunAt.formatted(date: .abbreviated, time: .shortened))"
             }
-            return "运行触发器：\(triggerTitle)"
+            return "运行自定义工具：\(triggerTitle)"
         }
 
         if automation.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {

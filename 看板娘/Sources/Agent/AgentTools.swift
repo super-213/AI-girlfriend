@@ -207,6 +207,10 @@ struct SwitchCharacterArguments: Codable, Sendable {
     let index: Int?
 }
 struct RunAutomationArguments: Codable, Sendable { let id: String }
+struct RunConfiguredActionArguments: Codable, Sendable {
+    let id: String
+    let operation: String?
+}
 
 @MainActor
 final class AgentToolRegistry {
@@ -330,6 +334,12 @@ final class AgentToolRegistry {
         registry.registerLegacy(SwitchCharacterTool(), arguments: SwitchCharacterArguments.self)
         registry.registerLegacy(ListAutomationsTool(), arguments: EmptyToolArguments.self)
         registry.registerLegacy(RunAutomationTool(), arguments: RunAutomationArguments.self)
+        registry.registerLegacy(ListConfiguredActionsTool(), arguments: EmptyToolArguments.self)
+        registry.registerLegacy(
+            RunConfiguredActionTool(),
+            arguments: RunConfiguredActionArguments.self,
+            behavior: .dynamicExternalSideEffect
+        )
         registry.registerLegacy(GetCodexTaskStatusTool(), arguments: EmptyToolArguments.self)
         return registry
     }
@@ -752,6 +762,129 @@ private final class RunAutomationTool: LegacyAgentTool {
             completion(.success("自动化已接受，requestID: \(result.requestID.uuidString)"))
         } catch {
             completion(.failure(error.localizedDescription))
+        }
+    }
+}
+
+@MainActor
+final class ListConfiguredActionsTool: LegacyAgentTool {
+    let definition = AgentToolDefinition(
+        name: "list_configured_actions",
+        description: "列出用户在设置中配置并启用的自定义工具，返回各工具的 ID、用途和可执行动作。",
+        parameters: ["type": "object", "properties": [:], "additionalProperties": false]
+    )
+    let requiresConfirmation = false
+    private let store: TriggerStore
+    private let registry: TriggerActionRegistry
+
+    init(store: TriggerStore = .shared, registry: TriggerActionRegistry = .shared) {
+        self.store = store
+        self.registry = registry
+    }
+
+    func approvalSummary(arguments: [String: Any]) -> String { "列出自定义工具" }
+
+    func execute(
+        arguments: [String: Any],
+        completion: @escaping @MainActor (AgentToolExecutionResult) -> Void
+    ) {
+        let items = store.triggers.compactMap { trigger -> ConfiguredActionItem? in
+            guard trigger.isEnabled,
+                  !trigger.inputDescription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let module = registry.module(for: trigger.action.type),
+                  module.isConfigured(trigger.action) else { return nil }
+            return ConfiguredActionItem(
+                id: trigger.id.uuidString,
+                name: trigger.normalizedTitle,
+                description: trigger.inputDescription,
+                action: module.title,
+                canStop: module.supportsStop,
+                stopDescription: module.supportsStop ? trigger.stopInputDescription : nil
+            )
+        }
+        guard let data = try? JSONEncoder().encode(items),
+              let output = String(data: data, encoding: .utf8) else {
+            completion(.failure("自定义工具列表编码失败"))
+            return
+        }
+        completion(.success(output))
+    }
+}
+
+private struct ConfiguredActionItem: Codable {
+    let id: String
+    let name: String
+    let description: String
+    let action: String
+    let canStop: Bool
+    let stopDescription: String?
+}
+
+@MainActor
+final class RunConfiguredActionTool: LegacyAgentTool {
+    let definition = AgentToolDefinition(
+        name: "run_configured_action",
+        description: "执行或停止用户已经配置的自定义工具。只能使用 list_configured_actions 或系统目录给出的 ID；文件和其他动作参数必须来自用户保存的配置。",
+        parameters: [
+            "type": "object",
+            "properties": [
+                "id": ["type": "string", "description": "已配置工具的 UUID"],
+                "operation": ["type": "string", "enum": ["start", "stop"], "description": "默认 start；仅可停止支持停止操作的动作"]
+            ],
+            "required": ["id"],
+            "additionalProperties": false
+        ]
+    )
+    let requiresConfirmation = false
+    private let store: TriggerStore
+    private let dispatcher: TriggerDispatcher
+    private let registry: TriggerActionRegistry
+
+    init(
+        store: TriggerStore = .shared,
+        dispatcher: TriggerDispatcher = .shared,
+        registry: TriggerActionRegistry = .shared
+    ) {
+        self.store = store
+        self.dispatcher = dispatcher
+        self.registry = registry
+    }
+
+    func requiresConfirmation(arguments: [String: Any]) -> Bool {
+        guard let rawID = arguments["id"] as? String,
+              let id = UUID(uuidString: rawID),
+              let trigger = store.trigger(id: id),
+              let module = registry.module(for: trigger.action.type) else { return true }
+        return module.requiresConfirmation
+    }
+
+    func approvalSummary(arguments: [String: Any]) -> String {
+        guard let rawID = arguments["id"] as? String,
+              let id = UUID(uuidString: rawID),
+              let trigger = store.trigger(id: id) else { return "运行自定义工具" }
+        return "\(arguments["operation"] as? String == "stop" ? "停止" : "运行")“\(trigger.normalizedTitle)”"
+    }
+
+    func execute(
+        arguments: [String: Any],
+        completion: @escaping @MainActor (AgentToolExecutionResult) -> Void
+    ) {
+        guard let rawID = arguments["id"] as? String,
+              let id = UUID(uuidString: rawID) else {
+            completion(.failure("id 不是有效 UUID"))
+            return
+        }
+        let result: TriggerHandlingResult
+        switch arguments["operation"] as? String ?? "start" {
+        case "start": result = dispatcher.runEnabledTrigger(id: id)
+        case "stop": result = dispatcher.stopEnabledTrigger(id: id)
+        default:
+            completion(.failure("operation 只能是 start 或 stop"))
+            return
+        }
+        switch result {
+        case .executed(let message): completion(.success(message))
+        case .failed(let message): completion(.failure(message))
         }
     }
 }

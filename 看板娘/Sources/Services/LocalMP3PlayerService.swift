@@ -41,14 +41,15 @@ final class LocalMP3PlayerService: NSObject, AVAudioPlayerDelegate {
     private var player: AVAudioPlayer?
     private var scopedURL: URL?
     private var activeTriggerId: UUID?
-    private var onFinish: ((UUID) -> Void)?
+    private var onFinish: ((UUID, Error?) -> Void)?
 
     var isPlaying: Bool { player?.isPlaying == true }
+    var activeTriggerID: UUID? { activeTriggerId }
 
     func play(
         bookmarkData: Data?,
         triggerId: UUID,
-        onFinish: @escaping (UUID) -> Void
+        onFinish: @escaping (UUID, Error?) -> Void
     ) throws {
         stop()
 
@@ -115,11 +116,11 @@ final class LocalMP3PlayerService: NSObject, AVAudioPlayerDelegate {
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         Task { @MainActor [weak self] in
-            self?.handlePlaybackFinished()
+            self?.handlePlaybackFinished(error: flag ? nil : LocalMP3PlayerError.unreadableFile)
         }
     }
 
-    private func handlePlaybackFinished() {
+    private func handlePlaybackFinished(error: Error?) {
         guard let activeTriggerId else {
             cleanupScopedResource()
             return
@@ -127,12 +128,12 @@ final class LocalMP3PlayerService: NSObject, AVAudioPlayerDelegate {
 
         let finish = onFinish
         cleanupScopedResource()
-        finish?(activeTriggerId)
+        finish?(activeTriggerId, error)
     }
 
     nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
         Task { @MainActor [weak self] in
-            self?.cleanupScopedResource()
+            self?.handlePlaybackFinished(error: error ?? LocalMP3PlayerError.unreadableFile)
         }
     }
 

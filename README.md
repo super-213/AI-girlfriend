@@ -74,7 +74,7 @@ Computer Use 的长期目标是形成“观察当前界面 → 判断下一步 �
 - 🧾 **命令执行管道**：模型可生成命令，客户端二次确认并执行安全命令
 - 🧩 **结构化控制 API**：通过 `PetControlService` 提供 sendMessage、switchCharacter、runAutomation、updateSettings、importSkill 等稳定 Swift API
 - 📝 **审计日志**：控制服务记录动作来源、请求 ID、执行状态和错误信息，便于追踪外部 Agent 行为
-- 🎵 **音乐请求**：未命中 MP3 触发器时交给 Agent，可由已导入的 Skill 处理
+- 🎵 **音乐请求**：用户可配置 MP3 自定义工具，由 Agent 决定何时调用；其他音乐任务可由已导入的 Skill 指导
 - 💾 **数据持久化**：普通配置使用 `@AppStorage + UserDefaults`，API Key 使用 macOS Keychain
 - 🧰 **快捷入口**：右键快捷菜单、双击完整对话、Dock + 菜单栏入口
 - ⏰ **自动交互**：随机间隔（270-330 秒）自动播放动作和消息
@@ -136,6 +136,7 @@ Computer Use 的长期目标是形成“观察当前界面 → 判断下一步 �
 - `run_command`：按用户配置的命令权限策略执行非交互式 Shell 命令
 - `list_pet_characters` / `switch_pet_character`：桌宠角色查询与切换
 - `list_automations` / `run_automation`：自动化查询与执行
+- `list_configured_actions` / `run_configured_action`：查询并运行用户配置的动作模块
 - `get_codex_task_status`：查询当前运行中的 Codex 任务、状态、工作目录和正在调用的工具
 
 `AgentTool` 协议与 `AgentToolRegistry` 支持继续注册结构化工具。Runtime 支持多工具调用、结果回灌、未知工具/参数错误反馈、取消和人在回路确认。Qwen/OpenAI-compatible、智谱和 Ollama 分别在 `APIManager` 中适配为统一的 `AgentMessage`/`AgentToolCall`。
@@ -153,7 +154,7 @@ Computer Use 的长期目标是形成“观察当前界面 → 判断下一步 �
 - 本地自用版本不启用 App Sandbox，因此 Shell 子进程可以访问 Homebrew 等外部可执行文件
 
 ### 7. 音乐请求
-- 用户配置的 MP3 触发器优先执行；未命中触发器的请求进入 Agent
+- 用户配置的 MP3 动作作为自定义工具提供给 Agent，由 Agent 通过 `run_configured_action` 调用
 - 不再按“我想听 / 播放 / 来一首”等关键词直接打开 Apple Music 搜索；可使用已导入的 Skill 指导 Agent 操作音乐 App
 
 ### 8. 机器可调用控制服务
@@ -221,15 +222,11 @@ PetApp (入口)
     ▼
 PetViewBackend.submitInput()
     │
-    ├─▶ TriggerDispatcher 意图识别
-    │   ├─ 命中 ─▶ 执行触发器
-    │   └─ 未命中 ─▶ 创建单次 Agent 会话
-    │                       │
-    │                       ▼
-    │                 AgentRuntime
-    │                 ├─▶ 原生 tool_calls
-    │                 ├─▶ 工具结果回灌
-    │                 └─▶ 继续推理直至最终回答
+    └─▶ AgentRuntime
+             ├─▶ 原生 tool_calls
+             ├─▶ run_configured_action → TriggerDispatcher → 动作模块
+             ├─▶ 工具结果回灌
+             └─▶ 继续推理直至最终回答
     │
     ▼
 流式回调 onReceive
@@ -314,7 +311,7 @@ PetViewBackend 监听自动化变化
     └─▶ markCompleted() 更新 lastRunAt / nextRunAt
 ```
 
-自动化流程和随机自动行为是两套机制：随机自动行为只播放动作与静态提示；设置页的提示词自动化会按用户配置的频率创建一次独立 Agent 会话，并在主宠物输出框展示模型响应。绑定触发器的自动化仍直接走确定性触发器调度。
+自动化流程和随机自动行为是两套机制：随机自动行为只播放动作与静态提示；设置页的提示词自动化会按用户配置的频率创建一次独立 Agent 会话，并在主宠物输出框展示模型响应。绑定自定义工具的自动化直接通过 `TriggerDispatcher` 运行已保存的动作模块。
 
 ### 6. 结构化控制流程
 

@@ -77,39 +77,6 @@ final class TriggerStore: ObservableObject {
         save()
     }
 
-    func updateAudioFile(for trigger: TriggerDefinition, url: URL) throws {
-        guard var updated = self.trigger(id: trigger.id) else { return }
-        let bookmarkData = try url.bookmarkData(
-            options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess],
-            includingResourceValuesForKeys: nil,
-            relativeTo: nil
-        )
-        updated.action.audioBookmarkData = bookmarkData
-        updated.action.audioFileName = url.lastPathComponent
-        updated.action.audioFilePath = url.path
-        updateTrigger(updated)
-    }
-
-    func enabledTriggersForRecognition() -> [TriggerDefinition] {
-        triggers.filter { trigger in
-            trigger.isEnabled
-                && !trigger.inputDescription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                && trigger.hasRunnableAction
-        }
-    }
-
-    func setRecognizing(_ isRecognizing: Bool) {
-        for trigger in triggers where trigger.isEnabled {
-            var state = runtimeStates[trigger.id] ?? .idle(triggerId: trigger.id, isEnabled: true)
-            if isRecognizing {
-                state.status = .recognizing
-            } else if state.status == .recognizing {
-                state.status = .idle
-            }
-            runtimeStates[trigger.id] = state
-        }
-    }
-
     @discardableResult
     func beginRun(triggerId: UUID, type: TriggerMatchType) -> TriggerRun {
         let run = TriggerRun(

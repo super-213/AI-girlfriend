@@ -6,7 +6,6 @@
 //
 
 import SwiftUI
-import UniformTypeIdentifiers
 
 struct TriggerSettingsTab: View {
     @ObservedObject var store: TriggerStore
@@ -55,7 +54,7 @@ struct TriggerSettingsTab: View {
             )
         }
         .alert(
-            "删除触发器？",
+            "删除自定义工具？",
             isPresented: $isShowingDeleteConfirmation,
             presenting: triggerPendingDeletion
         ) { trigger in
@@ -83,7 +82,7 @@ struct TriggerSettingsTab: View {
 
     private var header: some View {
         HStack(alignment: .center, spacing: DesignSpacing.xl) {
-            Text("触发器")
+            Text("自定义工具")
                 .font(DesignFonts.title)
 
             Spacer()
@@ -93,7 +92,7 @@ struct TriggerSettingsTab: View {
             }
             .enhancedButtonStyle()
             .keyboardShortcut("n", modifiers: .command)
-            .help("添加触发器（⌘N）")
+            .help("添加自定义工具（⌘N）")
         }
     }
 
@@ -103,11 +102,11 @@ struct TriggerSettingsTab: View {
                 .font(.system(size: 42))
                 .foregroundColor(DesignColors.primary)
 
-            Text("暂无触发器")
+            Text("暂无自定义工具")
                 .font(DesignFonts.headline)
 
             Button(action: presentNewTrigger) {
-                Label("添加触发器", systemImage: "plus.circle.fill")
+                Label("添加自定义工具", systemImage: "plus.circle.fill")
             }
             .enhancedButtonStyle()
         }
@@ -127,7 +126,7 @@ struct TriggerSettingsTab: View {
     private var triggerList: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: DesignSpacing.sm) {
-                Text("触发器列表")
+                Text("自定义工具列表")
                     .font(DesignFonts.headline)
 
                 Text("\(store.triggers.count)")
@@ -327,7 +326,8 @@ private struct TriggerRow: View {
         }
 
         if !trigger.hasRunnableAction {
-            return "需要选择 MP3 文件"
+            return TriggerActionRegistry.shared.module(for: trigger.action.type)?.missingConfigurationMessage
+                ?? "动作模块未安装"
         }
 
         return state.status.title
@@ -356,8 +356,6 @@ private struct TriggerEditorSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var draft: TriggerDraft
-    @State private var fileErrorMessage = ""
-    @State private var isShowingFileError = false
 
     init(
         store: TriggerStore,
@@ -390,44 +388,37 @@ private struct TriggerEditorSheet: View {
                             .toggleStyle(.switch)
                     }
 
-                    formSection(title: "识别用户意图", systemImage: "text.bubble") {
-                        fieldLabel("描述用户在什么情况下想触发动作")
+                    formSection(title: "供 Agent 识别", systemImage: "text.bubble") {
+                        fieldLabel("描述 Agent 在什么情况下应使用这个工具")
                         textEditor(text: $draft.inputDescription, minHeight: 88)
-                        keywordLabel(title: "触发关键词", value: originalTrigger.startKeyword)
                     }
 
-                    formSection(title: "执行动作", systemImage: "music.note") {
-                        HStack(spacing: DesignSpacing.md) {
-                            Image(systemName: draft.audioFileName == nil ? "waveform.badge.exclamationmark" : "waveform")
-                                .font(.title3)
-                                .foregroundColor(draft.audioFileName == nil ? DesignColors.warning : DesignColors.primary)
-                                .frame(width: 28)
-
-                            VStack(alignment: .leading, spacing: DesignSpacing.xs) {
-                                Text("播放音频")
-                                    .font(DesignFonts.body.weight(.semibold))
-                                Text(draft.audioFileName ?? "尚未选择 MP3 文件")
-                                    .font(DesignFonts.caption)
-                                    .foregroundColor(draft.audioFileName == nil ? DesignColors.warning : DesignColors.textSecondary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
+                    formSection(title: "执行动作", systemImage: "square.stack.3d.up") {
+                        Picker("动作类型", selection: $draft.action.type) {
+                            ForEach(TriggerActionRegistry.shared.modules.indices, id: \.self) { index in
+                                let module = TriggerActionRegistry.shared.modules[index]
+                                Label(module.title, systemImage: module.symbolName).tag(module.type)
                             }
-
-                            Spacer()
-
-                            Button {
-                                chooseMP3File()
-                            } label: {
-                                Label(draft.audioFileName == nil ? "选择" : "更换", systemImage: "folder")
+                        }
+                        .onChange(of: draft.action.type) { _, newType in
+                            if let module = TriggerActionRegistry.shared.module(for: newType) {
+                                draft.action = module.makeDefaultConfiguration()
                             }
-                            .buttonStyle(.bordered)
+                        }
+
+                        if let module = TriggerActionRegistry.shared.module(for: draft.action.type) {
+                            module.editor(configuration: $draft.action)
+                        } else {
+                            Text("此动作模块尚未安装，请选择其他动作类型。")
+                                .foregroundColor(DesignColors.warning)
                         }
                     }
 
-                    formSection(title: "终止动作", systemImage: "stop.circle") {
-                        fieldLabel("描述用户在什么情况下想停止当前动作")
-                        textEditor(text: $draft.stopInputDescription, minHeight: 76)
-                        keywordLabel(title: "终止关键词", value: originalTrigger.stopKeyword)
+                    if TriggerActionRegistry.shared.module(for: draft.action.type)?.supportsStop == true {
+                        formSection(title: "停止动作", systemImage: "stop.circle") {
+                            fieldLabel("描述 Agent 在什么情况下应停止此动作")
+                            textEditor(text: $draft.stopInputDescription, minHeight: 76)
+                        }
                     }
 
                     if let errorMessage = runtimeState.lastErrorMessage {
@@ -447,17 +438,12 @@ private struct TriggerEditorSheet: View {
         }
         .frame(width: 620)
         .frame(minHeight: 560, idealHeight: 650)
-        .alert("无法使用所选文件", isPresented: $isShowingFileError) {
-            Button("确定", role: .cancel) { }
-        } message: {
-            Text(fileErrorMessage)
-        }
     }
 
     private var sheetHeader: some View {
         HStack(alignment: .center, spacing: DesignSpacing.lg) {
             VStack(alignment: .leading, spacing: DesignSpacing.xs) {
-                Text(isNew ? "添加触发器" : "编辑触发器")
+                Text(isNew ? "添加自定义工具" : "编辑自定义工具")
                     .font(DesignFonts.headline)
                 Text(isNew ? "完成必要配置后添加到列表" : originalTrigger.normalizedTitle)
                     .font(DesignFonts.caption)
@@ -480,7 +466,7 @@ private struct TriggerEditorSheet: View {
     private var actionBar: some View {
         HStack(spacing: DesignSpacing.md) {
             if !draft.canSave {
-                Label("请填写触发与终止描述", systemImage: "exclamationmark.circle")
+                Label("请完成工具描述和动作配置", systemImage: "exclamationmark.circle")
                     .font(DesignFonts.caption)
                     .foregroundColor(DesignColors.warning)
             } else if hasUnsavedChanges || isNew {
@@ -574,50 +560,6 @@ private struct TriggerEditorSheet: View {
             )
     }
 
-    private func keywordLabel(title: String, value: String) -> some View {
-        HStack(spacing: DesignSpacing.md) {
-            Text(title)
-                .font(DesignFonts.caption)
-                .foregroundColor(DesignColors.textSecondary)
-
-            Spacer()
-
-            Text(value)
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundColor(DesignColors.primary)
-                .textSelection(.enabled)
-                .lineLimit(1)
-        }
-        .padding(DesignSpacing.md)
-        .background(DesignColors.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
-    }
-
-    private func chooseMP3File() {
-        let panel = NSOpenPanel()
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = false
-        panel.canChooseFiles = true
-        panel.allowedContentTypes = [UTType(filenameExtension: "mp3") ?? .audio]
-        panel.message = "选择要由触发器播放的 MP3 文件"
-
-        panel.begin { response in
-            guard response == .OK, let url = panel.url else { return }
-
-            do {
-                draft.audioBookmarkData = try url.bookmarkData(
-                    options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess],
-                    includingResourceValuesForKeys: nil,
-                    relativeTo: nil
-                )
-                draft.audioFileName = url.lastPathComponent
-                draft.audioFilePath = url.path
-            } catch {
-                fileErrorMessage = error.localizedDescription
-                isShowingFileError = true
-            }
-        }
-    }
-
     private func saveDraft() {
         let updated = draft.applying(to: originalTrigger)
 
@@ -632,28 +574,27 @@ private struct TriggerEditorSheet: View {
     }
 }
 
+@MainActor
 private struct TriggerDraft: Equatable {
     var title: String
     var isEnabled: Bool
     var inputDescription: String
     var stopInputDescription: String
-    var audioBookmarkData: Data?
-    var audioFileName: String?
-    var audioFilePath: String?
+    var action: TriggerActionConfiguration
 
     init(trigger: TriggerDefinition) {
         title = trigger.title
         isEnabled = trigger.isEnabled
         inputDescription = trigger.inputDescription
         stopInputDescription = trigger.stopInputDescription
-        audioBookmarkData = trigger.action.audioBookmarkData
-        audioFileName = trigger.action.audioFileName
-        audioFilePath = trigger.action.audioFilePath
+        action = trigger.action
     }
 
     var canSave: Bool {
-        !inputDescription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !stopInputDescription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard let module = TriggerActionRegistry.shared.module(for: action.type) else { return false }
+        return !inputDescription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && (!module.supportsStop || !stopInputDescription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            && module.isConfigured(action)
     }
 
     func applying(to trigger: TriggerDefinition) -> TriggerDefinition {
@@ -662,16 +603,14 @@ private struct TriggerDraft: Equatable {
         updated.isEnabled = isEnabled
         updated.inputDescription = inputDescription.trimmingCharacters(in: .whitespacesAndNewlines)
         updated.stopInputDescription = stopInputDescription.trimmingCharacters(in: .whitespacesAndNewlines)
-        updated.action.audioBookmarkData = audioBookmarkData
-        updated.action.audioFileName = audioFileName
-        updated.action.audioFilePath = audioFilePath
+        updated.action = action
         return updated
     }
 }
 
 private func color(for status: TriggerRuntimeStatus) -> Color {
     switch status {
-    case .disabled, .idle, .recognizing, .triggered:
+    case .disabled, .idle, .triggered:
         return DesignColors.textSecondary
     case .executing:
         return DesignColors.info

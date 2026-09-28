@@ -40,7 +40,6 @@ final class PetViewBackend: ObservableObject {
     @Published var showCommandConfirm = false
     @Published var pendingCommand = ""
     @Published private(set) var isExecutingCommand = false
-    @Published private(set) var isRecognizingTrigger = false
     @Published private(set) var isCompactingContext = false
     @Published var showOutputBox = false
     @Published private(set) var pendingAttachments: [LocalFileAttachment] = []
@@ -55,7 +54,7 @@ final class PetViewBackend: ObservableObject {
     }
 
     var isThinking: Bool {
-        if isRecognizingTrigger || isCompactingContext { return true }
+        if isCompactingContext { return true }
         switch stateCoordinator.snapshot.activityState {
         case .thinking, .talking, .automation, .triggered:
             return true
@@ -65,7 +64,7 @@ final class PetViewBackend: ObservableObject {
     }
 
     var isBusy: Bool {
-        isRecognizingTrigger || isExecutingCommand || isCompactingContext || stateCoordinator.isBusy
+        isExecutingCommand || isCompactingContext || stateCoordinator.isBusy
     }
 
     var isReacting: Bool {
@@ -120,6 +119,7 @@ final class PetViewBackend: ObservableObject {
         }
     }
     private var activeRequestKind: AgentRequestKind?
+    private var activeScheduledActionID: UUID?
     private var pendingCodexAnnouncements: [String] = []
     private var hasReceivedStreamContent = false
     private lazy var streamTextCoalescer = StreamingTextCoalescer { [weak self] text in
@@ -230,40 +230,7 @@ final class PetViewBackend: ObservableObject {
             return
         }
 
-        isRecognizingTrigger = true
-
-        triggerDispatcher.handleUserInput(
-            trimmedInput,
-            onExecutionStarted: { [weak self] in
-                guard let self, self.activeRequestID == runID else { return }
-                self.isRecognizingTrigger = false
-                self.stateCoordinator.send(.triggerMatched(runID))
-                self.stateCoordinator.send(.triggerStarted(runID))
-            },
-            completion: { [weak self] result in
-                guard let self, self.activeRequestID == runID else { return }
-                self.isRecognizingTrigger = false
-
-                switch result {
-                case .executed(let message):
-                    self.streamedResponse = message
-                    self.revealOutputBox(autoHideAfter: 10)
-                    if !LocalMP3PlayerService.shared.isPlaying {
-                        self.stateCoordinator.send(.triggerCompleted(runID))
-                        self.activeRequestID = nil
-                        self.activeRequestKind = nil
-                    }
-                case .failed(let message):
-                    self.streamedResponse = "触发器执行失败：\(message)"
-                    self.revealOutputBox(autoHideAfter: 15)
-                    self.stateCoordinator.send(.triggerFailed(runID, message))
-                    self.activeRequestID = nil
-                    self.activeRequestKind = nil
-                case .noEnabledTriggers, .notMatched:
-                    self.continueChatProcessing(trimmedInput, runID: runID)
-                }
-            }
-        )
+        continueChatProcessing(trimmedInput, runID: runID)
     }
 
     @discardableResult
@@ -317,17 +284,15 @@ final class PetViewBackend: ObservableObject {
             case .executed(let message):
                 streamedResponse = message
                 revealOutputBox(autoHideAfter: 10)
-                if !LocalMP3PlayerService.shared.isPlaying {
+                if TriggerStore.shared.runtimeStates[triggerID]?.status == .executing {
+                    activeScheduledActionID = triggerID
+                } else {
                     stateCoordinator.send(.automationCompleted(runID))
                     activeRequestID = nil
                 }
             case .failed(let message):
                 streamedResponse = "自动化触发器执行失败：\(message)"
                 stateCoordinator.send(.automationFailed(runID, message))
-                activeRequestID = nil
-            case .noEnabledTriggers, .notMatched:
-                streamedResponse = "自动化触发器未执行"
-                stateCoordinator.send(.automationFailed(runID, "触发器未执行"))
                 activeRequestID = nil
             }
         } else {
@@ -344,14 +309,17 @@ final class PetViewBackend: ObservableObject {
     }
 
     func cancelActiveRequest() {
-        guard activeRequestID != nil || isRecognizingTrigger || isExecutingCommand || isCompactingContext else { return }
+        guard activeRequestID != nil || isExecutingCommand || isCompactingContext else { return }
         let cancelledKind = activeRequestKind
+        if let activeScheduledActionID {
+            _ = triggerDispatcher.stopEnabledTrigger(id: activeScheduledActionID)
+        }
         streamTextCoalescer.reset()
         agentRuntime.cancel()
         apiManager.cancelStreamRequest()
         activeRequestID = nil
         activeRequestKind = nil
-        isRecognizingTrigger = false
+        activeScheduledActionID = nil
         isCompactingContext = false
         isExecutingCommand = false
         showCommandConfirm = false
@@ -643,7 +611,7 @@ final class PetViewBackend: ObservableObject {
         apiManager.cancelStreamRequest()
         activeRequestID = nil
         activeRequestKind = nil
-        isRecognizingTrigger = false
+        activeScheduledActionID = nil
         isCompactingContext = false
         isExecutingCommand = false
         showCommandConfirm = false
@@ -684,7 +652,7 @@ final class PetViewBackend: ObservableObject {
             announcement = "Codex 已完成「\(task.title)」。"
         }
 
-        guard activeRequestID == nil, !isRecognizingTrigger, !isExecutingCommand, !isCompactingContext else {
+        guard activeRequestID == nil, !isExecutingCommand, !isCompactingContext else {
             pendingCodexAnnouncements.append(announcement)
             return
         }
@@ -693,7 +661,6 @@ final class PetViewBackend: ObservableObject {
 
     private func showPendingCodexAnnouncementIfPossible() {
         guard activeRequestID == nil,
-              !isRecognizingTrigger,
               !isExecutingCommand,
               !isCompactingContext,
               !pendingCodexAnnouncements.isEmpty else { return }
@@ -995,7 +962,26 @@ final class PetViewBackend: ObservableObject {
             guard let runID = notification.object as? UUID else { return }
             Task { @MainActor in
                 self?.stateCoordinator.send(.audioCompleted(runID))
-                self?.activeRequestID = nil
+            }
+        })
+        notificationObservers.append(center.addObserver(forName: .configuredActionDidFinish, object: nil, queue: .main) { [weak self] notification in
+            guard let triggerID = notification.object as? UUID else { return }
+            Task { @MainActor in
+                guard let self, self.activeScheduledActionID == triggerID,
+                      let runID = self.activeRequestID else { return }
+                self.activeScheduledActionID = nil
+                let state = TriggerStore.shared.runtimeStates[triggerID]
+                if state?.status == .succeeded {
+                    self.stateCoordinator.send(.automationCompleted(runID))
+                } else {
+                    let message = state?.lastErrorMessage ?? "动作已终止"
+                    self.streamedResponse = "自定义工具执行失败：\(message)"
+                    self.stateCoordinator.send(.automationFailed(
+                        runID,
+                        message
+                    ))
+                }
+                self.activeRequestID = nil
             }
         })
         notificationObservers.append(center.addObserver(forName: Notification.Name("SettingsChanged"), object: nil, queue: .main) { [weak self] _ in
