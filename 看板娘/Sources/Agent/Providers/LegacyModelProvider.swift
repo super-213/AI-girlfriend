@@ -1,6 +1,6 @@
 import Foundation
 
-/// Bridges the callback-based APIManager/AgentModelClient into the Core provider protocol.
+/// Bridges callback-based AgentModelClient implementations into the Core provider protocol.
 final class LegacyModelProvider: AgentModelProvider, @unchecked Sendable {
     let id: String
     let capabilities: ModelCapabilities
@@ -39,7 +39,10 @@ final class LegacyModelProvider: AgentModelProvider, @unchecked Sendable {
                                     inputTokens: $0.promptTokens,
                                     outputTokens: $0.completionTokens ?? 0,
                                     totalTokens: $0.totalTokens
-                                        ?? ($0.promptTokens + ($0.completionTokens ?? 0))
+                                        ?? ($0.promptTokens + ($0.completionTokens ?? 0)),
+                                    cachedTokens: $0.cachedTokens,
+                                    cacheCreationTokens: $0.cacheCreationTokens,
+                                    cacheWriteTokens: $0.cacheWriteTokens
                                 )
                             }
                         )))

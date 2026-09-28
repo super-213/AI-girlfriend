@@ -388,7 +388,8 @@ struct AgentPhase78Tests {
             #"data: {"id":"chat-1","choices":[{"delta":{"content":"ok"}}]}"#,
             #"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-","function":{"name":"look","arguments":"{\"q\":"}}]}}]}"#,
             #"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"1","function":{"name":"up","arguments":"\"x\"}"}}]}}]}"#,
-            #"data: {"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}"#,
+            #"data: {"choices":[{"finish_reason":"stop"}]}"#,
+            #"data: {"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6,"prompt_tokens_details":{"cached_tokens":2}}}"#,
             "data: [DONE]"
         ])
         let provider = OpenAICompatibleChatProvider(
@@ -414,6 +415,7 @@ struct AgentPhase78Tests {
         #expect(response.content == "ok")
         #expect(response.toolCalls == [ToolCallItem(id: "call-1", name: "lookup", arguments: #"{"q":"x"}"#)])
         #expect(response.usage?.totalTokens == 6)
+        #expect(response.usage?.cachedTokens == 2)
     }
 
     @Test

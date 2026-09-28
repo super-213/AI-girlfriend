@@ -238,6 +238,22 @@ struct AgentTokenUsage: Equatable {
     let cacheCreationTokens: Int?
     let cacheWriteTokens: Int?
 
+    init(
+        promptTokens: Int,
+        completionTokens: Int?,
+        totalTokens: Int?,
+        cachedTokens: Int?,
+        cacheCreationTokens: Int?,
+        cacheWriteTokens: Int?
+    ) {
+        self.promptTokens = promptTokens
+        self.completionTokens = completionTokens
+        self.totalTokens = totalTokens
+        self.cachedTokens = cachedTokens
+        self.cacheCreationTokens = cacheCreationTokens
+        self.cacheWriteTokens = cacheWriteTokens
+    }
+
     var cacheHitRatio: Double? {
         guard promptTokens > 0, let cachedTokens else { return nil }
         return Double(cachedTokens) / Double(promptTokens)
@@ -312,6 +328,28 @@ struct AgentCacheMetrics: Codable, Equatable {
 
 enum AgentCacheMetricsStore {
     static let storageKey = "agent.cacheMetrics.v1"
+
+    @discardableResult
+    static func record(
+        _ usage: AgentUsage,
+        provider: String,
+        model: String,
+        defaults: UserDefaults = .standard
+    ) -> AgentCacheMetrics {
+        record(
+            AgentTokenUsage(
+                promptTokens: usage.inputTokens,
+                completionTokens: usage.outputTokens,
+                totalTokens: usage.totalTokens,
+                cachedTokens: usage.cachedTokens,
+                cacheCreationTokens: usage.cacheCreationTokens,
+                cacheWriteTokens: usage.cacheWriteTokens
+            ),
+            provider: provider,
+            model: model,
+            defaults: defaults
+        )
+    }
 
     static func record(
         _ usage: AgentTokenUsage,

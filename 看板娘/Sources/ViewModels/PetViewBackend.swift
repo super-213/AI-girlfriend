@@ -316,7 +316,6 @@ final class PetViewBackend: ObservableObject {
         }
         streamTextCoalescer.reset()
         agentRuntime.cancel()
-        apiManager.cancelStreamRequest()
         activeRequestID = nil
         activeRequestKind = nil
         activeScheduledActionID = nil
@@ -608,7 +607,6 @@ final class PetViewBackend: ObservableObject {
     private func cancelPetConversationDeletedFromDialog() {
         streamTextCoalescer.reset()
         agentRuntime.cancel()
-        apiManager.cancelStreamRequest()
         activeRequestID = nil
         activeRequestKind = nil
         activeScheduledActionID = nil

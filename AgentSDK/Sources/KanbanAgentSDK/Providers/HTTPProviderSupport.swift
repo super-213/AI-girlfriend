@@ -421,7 +421,22 @@ enum AgentProviderWireSupport {
             ?? 0
         let total = (object["total_tokens"] as? NSNumber)?.intValue ?? input + output
         guard input > 0 || output > 0 || total > 0 else { return nil }
-        return AgentUsage(inputTokens: input, outputTokens: output, totalTokens: total)
+        let inputDetails = object["input_tokens_details"] as? [String: Any]
+        let promptDetails = object["prompt_tokens_details"] as? [String: Any]
+        return AgentUsage(
+            inputTokens: input,
+            outputTokens: output,
+            totalTokens: total,
+            cachedTokens: (inputDetails?["cached_tokens"] as? NSNumber)?.intValue
+                ?? (promptDetails?["cached_tokens"] as? NSNumber)?.intValue
+                ?? (object["cached_tokens"] as? NSNumber)?.intValue,
+            cacheCreationTokens: (inputDetails?["cache_creation_input_tokens"] as? NSNumber)?.intValue
+                ?? (promptDetails?["cache_creation_input_tokens"] as? NSNumber)?.intValue
+                ?? (object["cache_creation_input_tokens"] as? NSNumber)?.intValue,
+            cacheWriteTokens: (inputDetails?["cache_write_tokens"] as? NSNumber)?.intValue
+                ?? (promptDetails?["cache_write_tokens"] as? NSNumber)?.intValue
+                ?? (object["cache_write_tokens"] as? NSNumber)?.intValue
+        )
     }
 
     static func jsonObject(from line: String) throws -> [String: Any]? {

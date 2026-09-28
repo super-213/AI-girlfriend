@@ -8,11 +8,15 @@
 import Foundation
 
 @MainActor
-protocol AgentModelClient: AnyObject {
+protocol AgentContextWindowClient: AnyObject {
     var contextWindowConfigurationIdentifier: String { get }
     func resolveContextWindowTokenCount(
         completion: @escaping @MainActor @Sendable (Int?) -> Void
     )
+}
+
+@MainActor
+protocol AgentModelClient: AgentContextWindowClient {
     func sendAgentStreamRequest(
         messages: [AgentMessage],
         tools: [AgentToolDefinition],
@@ -24,7 +28,7 @@ protocol AgentModelClient: AnyObject {
     func cancelStreamRequest()
 }
 
-extension AgentModelClient {
+extension AgentContextWindowClient {
     var contextWindowConfigurationIdentifier: String { "context-window-unavailable" }
 
     func resolveContextWindowTokenCount(
@@ -34,7 +38,7 @@ extension AgentModelClient {
     }
 }
 
-extension APIManager: AgentModelClient {}
+extension APIManager: AgentContextWindowClient {}
 
 enum AgentRuntimeEvent: Sendable {
     case run(AgentRunEvent)
@@ -75,7 +79,8 @@ final class AgentRuntime {
     private(set) var isRunning = false
     private(set) var sessionSnapshot: AgentSessionSnapshot
 
-    private let apiManager: any AgentModelClient
+    private let apiManager: any AgentContextWindowClient
+    private let cacheMetricsIdentity: (provider: String, model: String)?
     private let registry: AgentToolRegistry
     private let systemPromptProvider: @MainActor @Sendable () -> String
     private let enabledSkillNameResolver: @MainActor @Sendable (String) -> String?
@@ -99,7 +104,7 @@ final class AgentRuntime {
     private var resolvedContextWindowTokenCount: Int?
 
     init(
-        apiManager: any AgentModelClient = APIManager(),
+        apiManager: any AgentContextWindowClient = APIManager(),
         registry: AgentToolRegistry = .standard(),
         contextCompactionPolicy: AgentContextCompactionPolicy = .standard,
         runConfiguration: RunConfiguration = RunConfiguration(),
@@ -125,6 +130,9 @@ final class AgentRuntime {
         systemPromptProvider: @escaping @MainActor @Sendable () -> String
     ) {
         self.apiManager = apiManager
+        cacheMetricsIdentity = modelProvider == nil
+            ? (apiManager as? APIManager)?.cacheMetricsIdentity
+            : nil
         self.registry = registry
         fallbackContextCompactionPolicy = contextCompactionPolicy
         self.runConfiguration = runConfiguration
@@ -147,8 +155,10 @@ final class AgentRuntime {
             baseProvider = modelProvider
         } else if let manager = apiManager as? APIManager {
             baseProvider = manager.makeAgentModelProvider()
+        } else if let legacyClient = apiManager as? any AgentModelClient {
+            baseProvider = LegacyModelProvider(client: legacyClient)
         } else {
-            baseProvider = LegacyModelProvider(client: apiManager)
+            preconditionFailure("AgentRuntime requires a model provider or AgentModelClient")
         }
         let provider = ToolCallNormalizingModelProvider(base: baseProvider) { call in
             guard !registry.containsTool(named: call.name),
@@ -209,13 +219,6 @@ final class AgentRuntime {
         eventContinuation.yield(.sessionUpdated(snapshot))
     }
 
-    func restoreConversation(_ history: [AgentMessage]) {
-        restoreSession(AgentSessionSnapshot(
-            legacyMessages: history,
-            providerConfigurationID: apiManager.contextWindowConfigurationIdentifier
-        ))
-    }
-
     func restoreSession(_ snapshot: AgentSessionSnapshot) {
         cancel()
         sessionSnapshot = snapshot
@@ -244,7 +247,7 @@ final class AgentRuntime {
         activeRun?.cancel()
         eventTask?.cancel()
         resultTask?.cancel()
-        apiManager.cancelStreamRequest()
+        (apiManager as? any AgentModelClient)?.cancelStreamRequest()
         activeRun = nil
         eventTask = nil
         resultTask = nil
@@ -351,6 +354,15 @@ final class AgentRuntime {
         case .approvalRequired, .runCompleted, .runFailed:
             // Terminal and approval events are emitted only after the Session snapshot is current.
             break
+        case .modelCompleted(let snapshot):
+            if let usage = snapshot.response.usage, let cacheMetricsIdentity {
+                AgentCacheMetricsStore.record(
+                    usage,
+                    provider: cacheMetricsIdentity.provider,
+                    model: cacheMetricsIdentity.model
+                )
+            }
+            eventContinuation.yield(.run(event))
         default:
             eventContinuation.yield(.run(event))
         }

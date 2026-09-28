@@ -21,12 +21,7 @@ extension View {
         self.buttonStyle(EnhancedButtonStyle(isPrimary: isPrimary, isDisabled: isDisabled))
     }
     
-    /// 应用带有自定义滚动条的平滑滚动样式
-    func smoothScrollStyle() -> some View {
-        self.modifier(SmoothScrollStyle())
-    }
 }
-
 
 // MARK: - 增强文本字段样式
 
@@ -130,17 +125,5 @@ private struct EnhancedButtonStyleBody: View {
     /// 根据按钮类型计算前景颜色
     private var buttonForegroundColor: Color {
         isPrimary ? .white : DesignColors.textPrimary
-    }
-}
-
-
-// MARK: - 平滑滚动样式
-
-/// 提供平滑滚动行为的视图修饰器
-/// 使用系统默认滚动条
-struct SmoothScrollStyle: ViewModifier {
-    func body(content: Content) -> some View {
-        content
-            .scrollIndicators(.automatic)
     }
 }

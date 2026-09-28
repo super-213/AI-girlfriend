@@ -139,7 +139,7 @@ Computer Use 的长期目标是形成“观察当前界面 → 判断下一步 �
 - `list_configured_actions` / `run_configured_action`：查询并运行用户配置的动作模块
 - `get_codex_task_status`：查询当前运行中的 Codex 任务、状态、工作目录和正在调用的工具
 
-`AgentTool` 协议与 `AgentToolRegistry` 支持继续注册结构化工具。Runtime 支持多工具调用、结果回灌、未知工具/参数错误反馈、取消和人在回路确认。Qwen/OpenAI-compatible、智谱和 Ollama 分别在 `APIManager` 中适配为统一的 `AgentMessage`/`AgentToolCall`。
+`AgentTool` 协议与 `AgentToolRegistry` 支持继续注册结构化工具。Runtime 支持多工具调用、结果回灌、未知工具/参数错误反馈、取消和人在回路确认。`APIManager` 读取当前模型配置并创建 AgentSDK Provider；Qwen/OpenAI-compatible、智谱和 Ollama 的请求构建与流式解析由 `AgentSDK/Sources/KanbanAgentSDK/Providers` 负责。
 
 长会话接近上下文预算时，Runtime 会自动压缩较早轮次：保留稳定的系统提示和最近的完整用户轮次，将较早对话、工具调用与结果整理为结构化摘要。用户也可以通过 `/compact_context` 工具主动触发压缩；主动压缩不受自动阈值限制，会保留当前最新完整轮次并摘要更早内容。对使用业务空间专属域名的 OpenAI-Compatible/Qwen 配置，Runtime 会尝试查询模型元数据，并在估算上下文达到模型窗口的 85% 时触发；查询失败或未返回窗口大小时回退到 100,000 Token。压缩以完整轮次为边界，不会拆开 `tool_call`/`tool` 消息；摘要失败时保留原始历史并继续用户请求。界面仍保存完整可见对话，只有发给模型的 Agent 历史会被压缩，压缩请求也不会计入正常对话的缓存命中率。
 - 与主窗口共用 `APIManager` 配置（同一套模型参数）
@@ -189,7 +189,8 @@ PetApp (入口)
     ├─▶ PetRootView (组件化主宠物视图)
     │       └─▶ PetViewBackend ─▶ PetStateCoordinator
     │               ├─▶ PetControlService
-    │               ├─▶ APIManager
+    │               ├─▶ AgentRuntime ─▶ AgentSDK Provider
+    │               ├─▶ APIManager（配置与系统提示词）
     │               ├─▶ PetAssetResolver
     │               └─▶ TriggerDispatcher / AutomationStore
     │
@@ -205,7 +206,7 @@ PetApp (入口)
     │
     └─▶ DialogWindowController (Ctrl+T)
             └─▶ DialogChatView + DialogChatViewModel
-                    └─▶ APIManager
+                    └─▶ AgentRuntime ─▶ AgentSDK Provider
 ```
 
 `PetControlService` 不替代 ViewModel 的界面状态职责，而是把“外部可控制的动作”从 UI 层抽出来。UI 触发、自动化触发和未来的跨进程 Agent 触发都应落到同一套服务方法上，避免同一动作在多个入口重复实现。
@@ -536,7 +537,7 @@ apiKey: "ollama" // 本地模式通常不会校验
 - **PreferencesViewBackend.swift**：设置分区管理、角色导入、agent/skill 管理
 
 ### Service 层
-- **APIManager.swift**：多 Provider 请求构建、流式解析、system prompt 增强注入
+- **APIManager.swift**：读取模型配置、查询上下文窗口并增强 system prompt
 - **PetControlService.swift**：机器可调用控制面，定义结构化请求/响应、错误码、动作路由和审计日志
 - **GIFDurationCalculator.swift**：GIF/APNG 实际播放时长计算
 - **PetAssetResolver.swift**：状态素材轮换、交互素材和统一回退链
@@ -559,9 +560,9 @@ apiKey: "ollama" // 本地模式通常不会校验
 4. 旧版 `normalGif/clickGif` 自定义角色按已确认策略不自动迁移，需要重新导入
 
 ### 添加新 AI 服务商
-1. 在 `APIManager.buildRequest()` 增加 provider 分支
-2. 在 `PreferencesViewBackend.handleProviderChange()` 增加默认参数
-3. 在 `APIManager.urlSession(_:dataTask:didReceive:)` 增加流式解析逻辑
+1. 在 `AgentSDK/Sources/KanbanAgentSDK/Providers` 实现请求构建和流式解析
+2. 在 `APIManager.makeAgentModelProvider()` 接入新 Provider
+3. 在模型配置和设置界面增加服务商选项及默认参数
 
 ### 扩展 skill 能力
 1. 准备 `agent.md`（可导入或在设置页生成示例）

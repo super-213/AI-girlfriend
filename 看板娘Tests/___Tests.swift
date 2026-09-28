@@ -1134,6 +1134,33 @@ struct AgentFoundationTests {
     }
 
     @Test
+    func recordsCacheMetricsFromCurrentProviderUsage() throws {
+        let suiteName = "CurrentProviderCacheMetricsTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let metrics = AgentCacheMetricsStore.record(
+            AgentUsage(
+                inputTokens: 800,
+                outputTokens: 100,
+                totalTokens: 900,
+                cachedTokens: 600
+            ),
+            provider: "qwen",
+            model: "qwen-plus",
+            defaults: defaults
+        )
+
+        #expect(metrics.requestCount == 1)
+        #expect(metrics.cachedTokens == 600)
+        #expect(metrics.cacheHitRatio == 0.75)
+        #expect(DialogCacheStatus.load(from: defaults).metrics == nil)
+        defaults.set("qwen", forKey: "provider")
+        defaults.set("qwen-plus", forKey: "aiModel")
+        #expect(DialogCacheStatus.load(from: defaults).cacheHitRatio == 0.75)
+    }
+
+    @Test
     func dialogCacheStatusLoadsMetricsForTheActiveProviderAndModel() throws {
         let suiteName = "DialogCacheStatusTests.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suiteName))

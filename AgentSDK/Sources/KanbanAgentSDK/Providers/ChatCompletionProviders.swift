@@ -12,6 +12,7 @@ struct ChatCompletionStreamParser: AgentStreamParser {
     private var toolParts: [Int: StreamingToolPart] = [:]
     private var usage: AgentUsage?
     private var completed = false
+    private var sawFinishReason = false
 
     mutating func consume(line: String) throws -> [ModelStreamEvent] {
         guard let json = try AgentProviderWireSupport.jsonObject(from: line) else { return [] }
@@ -48,16 +49,17 @@ struct ChatCompletionStreamParser: AgentStreamParser {
             }
         }
         if let finishReason = choice["finish_reason"], !(finishReason is NSNull) {
-            events += completeIfNeeded()
+            sawFinishReason = true
         }
         return events
     }
 
     mutating func finish() throws -> [ModelStreamEvent] {
-        guard completed else {
+        if completed { return [] }
+        guard sawFinishReason else {
             throw ModelProviderError.invalidResponse("Chat Completions 流在完成事件前中断")
         }
-        return []
+        return completeIfNeeded()
     }
 
     private mutating func completeIfNeeded() -> [ModelStreamEvent] {

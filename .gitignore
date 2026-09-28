@@ -22,6 +22,7 @@ xcuserdata/
 
 # Logs
 *.log
+*.profraw
 
 # Playground
 timeline.xctimeline
