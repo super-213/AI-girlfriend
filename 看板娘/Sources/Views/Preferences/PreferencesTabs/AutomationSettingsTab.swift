@@ -315,6 +315,8 @@ struct AutomationSettingsTab: View {
                         draft = AutomationDraft(automation: automation)
                     } label: {
                         Label("还原", systemImage: "arrow.counterclockwise")
+                            .frame(minHeight: 40)
+                            .padding(.horizontal, DesignSpacing.sm)
                     }
                     .enhancedButtonStyle(isPrimary: false)
 
@@ -322,6 +324,8 @@ struct AutomationSettingsTab: View {
 
                     Button(action: saveDraft) {
                         Label("保存", systemImage: "checkmark")
+                            .frame(minHeight: 40)
+                            .padding(.horizontal, DesignSpacing.sm)
                     }
                     .enhancedButtonStyle(isPrimary: true, isDisabled: !draft.canSave)
                     .disabled(!draft.canSave)
@@ -514,45 +518,174 @@ private struct FrequencyEditor: View {
     @Binding var kind: AutomationFrequency.Kind
     @Binding var dayInterval: Int
     @Binding var scheduledAt: Date
+    @State private var isTimeWheelPresented = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: DesignSpacing.sm) {
-            Text("频率")
-                .font(DesignFonts.caption)
-                .foregroundColor(DesignColors.textSecondary)
-
-            Picker("频率", selection: $kind) {
-                ForEach(AutomationFrequency.Kind.allCases) { option in
-                    Text(title(for: option)).tag(option)
-                }
-            }
-            .pickerStyle(.menu)
-
-            DatePicker("计划时间", selection: $scheduledAt, displayedComponents: [.date, .hourAndMinute])
-                .datePickerStyle(.compact)
-                .padding(DesignSpacing.md)
-                .background(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .fill(DesignColors.surfaceLight)
-                )
-
-            if kind == .everyNDays {
-                Stepper(value: $dayInterval, in: 2...7) {
-                    HStack {
-                        Text("每 \(dayInterval) 天")
-                        Spacer()
-                        Text("2-7")
-                            .font(DesignFonts.caption)
-                            .foregroundColor(DesignColors.textSecondary)
+        VStack(alignment: .leading, spacing: DesignSpacing.md) {
+            HStack(spacing: DesignSpacing.md) {
+                Picker("频率", selection: $kind) {
+                    ForEach(AutomationFrequency.Kind.allCases) { option in
+                        Text(title(for: option)).tag(option)
                     }
                 }
-                .padding(DesignSpacing.md)
-                .background(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .fill(DesignColors.surfaceLight)
-                )
+                .pickerStyle(.menu)
+                .controlSize(.large)
+                .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+
+                if kind == .everyNDays {
+                    HStack(spacing: DesignSpacing.sm) {
+                        Button {
+                            dayInterval = max(2, dayInterval - 1)
+                        } label: {
+                            Image(systemName: "minus")
+                                .frame(width: 44, height: 44)
+                        }
+                        .buttonStyle(ScheduleStepButtonStyle())
+                        .disabled(dayInterval <= 2)
+                        .accessibilityLabel("减少间隔天数")
+
+                        Text("\(dayInterval) 天")
+                            .font(DesignFonts.body.weight(.semibold))
+                            .monospacedDigit()
+                            .frame(minWidth: 50)
+
+                        Button {
+                            dayInterval = min(7, dayInterval + 1)
+                        } label: {
+                            Image(systemName: "plus")
+                                .frame(width: 44, height: 44)
+                        }
+                        .buttonStyle(ScheduleStepButtonStyle())
+                        .disabled(dayInterval >= 7)
+                        .accessibilityLabel("增加间隔天数")
+                    }
+                    .padding(.horizontal, DesignSpacing.sm)
+                    .frame(minHeight: 52)
+                    .background(DesignColors.surfaceLight, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .accessibilityElement(children: .contain)
+                    .accessibilityLabel("每 \(dayInterval) 天")
+                }
+            }
+
+            HStack(spacing: DesignSpacing.md) {
+                DatePicker(kind == .runOnce ? "运行日期" : "开始日期", selection: dateBinding, displayedComponents: .date)
+                    .datePickerStyle(.compact)
+                    .controlSize(.large)
+                    .frame(maxWidth: .infinity, minHeight: 52, alignment: .leading)
+                    .padding(.horizontal, DesignSpacing.md)
+                    .background(DesignColors.surfaceLight, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+
+                Button {
+                    isTimeWheelPresented.toggle()
+                } label: {
+                    HStack(spacing: DesignSpacing.sm) {
+                        Text(kind == .runOnce ? "运行时间" : "开始时间")
+                            .foregroundStyle(DesignColors.textSecondary)
+                        Spacer(minLength: DesignSpacing.sm)
+                        Text(scheduledAt.formatted(date: .omitted, time: .shortened))
+                            .fontWeight(.semibold)
+                            .monospacedDigit()
+                        Image(systemName: "chevron.down")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(DesignColors.textSecondary)
+                    }
+                    .font(DesignFonts.body)
+                    .padding(.horizontal, DesignSpacing.md)
+                    .frame(maxWidth: .infinity, minHeight: 52)
+                    .background(DesignColors.surfaceLight, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .popover(isPresented: $isTimeWheelPresented, arrowEdge: .bottom) {
+                    timeWheel
+                }
             }
         }
+    }
+
+    private var timeWheel: some View {
+        VStack(spacing: DesignSpacing.md) {
+            HStack(spacing: DesignSpacing.sm) {
+                ScheduleWheelColumn(
+                    title: "小时",
+                    values: uses12HourClock ? Array(1...12) : Array(0...23),
+                    selection: hourBinding
+                )
+                ScheduleWheelColumn(title: "分钟", values: Array(0...59), selection: minuteBinding)
+
+                if uses12HourClock {
+                    ScheduleWheelColumn(title: "时段", values: [0, 1], selection: periodBinding, isPeriod: true)
+                }
+            }
+
+            Button {
+                isTimeWheelPresented = false
+            } label: {
+                Text("完成")
+                    .frame(maxWidth: .infinity, minHeight: 36)
+            }
+            .buttonStyle(.borderedProminent)
+        }
+        .padding(DesignSpacing.lg)
+    }
+
+    private var uses12HourClock: Bool {
+        DateFormatter.dateFormat(fromTemplate: "j", options: 0, locale: .current)?.contains("a") == true
+    }
+
+    private var hourBinding: Binding<Int> {
+        Binding(
+            get: {
+                let hour = Calendar.current.component(.hour, from: scheduledAt)
+                return uses12HourClock ? (hour + 11) % 12 + 1 : hour
+            },
+            set: { selectedHour in
+                let hour = uses12HourClock
+                    ? selectedHour % 12 + (Calendar.current.component(.hour, from: scheduledAt) < 12 ? 0 : 12)
+                    : selectedHour
+                setTime(hour: hour, minute: Calendar.current.component(.minute, from: scheduledAt))
+            }
+        )
+    }
+
+    private var minuteBinding: Binding<Int> {
+        Binding(
+            get: { Calendar.current.component(.minute, from: scheduledAt) },
+            set: { setTime(hour: Calendar.current.component(.hour, from: scheduledAt), minute: $0) }
+        )
+    }
+
+    private var periodBinding: Binding<Int> {
+        Binding(
+            get: { Calendar.current.component(.hour, from: scheduledAt) < 12 ? 0 : 1 },
+            set: { period in
+                let hour = Calendar.current.component(.hour, from: scheduledAt) % 12 + period * 12
+                setTime(hour: hour, minute: Calendar.current.component(.minute, from: scheduledAt))
+            }
+        )
+    }
+
+    private func setTime(hour: Int, minute: Int) {
+        let calendar = Calendar.current
+        var components = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: scheduledAt)
+        components.hour = hour
+        components.minute = minute
+        scheduledAt = calendar.date(from: components) ?? scheduledAt
+    }
+
+    private var dateBinding: Binding<Date> {
+        Binding(
+            get: { scheduledAt },
+            set: { newDate in
+                let calendar = Calendar.current
+                var components = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: scheduledAt)
+                let selected = calendar.dateComponents([.year, .month, .day], from: newDate)
+                components.year = selected.year
+                components.month = selected.month
+                components.day = selected.day
+                scheduledAt = calendar.date(from: components) ?? newDate
+            }
+        )
     }
 
     private func title(for kind: AutomationFrequency.Kind) -> String {
@@ -566,6 +699,91 @@ private struct FrequencyEditor: View {
         case .monthly: return "每月"
         case .yearly: return "每年"
         }
+    }
+}
+
+private struct ScheduleWheelColumn: View {
+    let title: String
+    let values: [Int]
+    @Binding var selection: Int
+    var isPeriod = false
+
+    @State private var centeredValue: Int?
+
+    private let rowHeight: CGFloat = 40
+
+    var body: some View {
+        VStack(spacing: DesignSpacing.xs) {
+            Text(title)
+                .font(DesignFonts.caption)
+                .foregroundStyle(DesignColors.textSecondary)
+
+            ScrollView(.vertical) {
+                LazyVStack(spacing: 0) {
+                    ForEach(values, id: \.self) { value in
+                        Button {
+                            selection = value
+                            centeredValue = value
+                        } label: {
+                            Text(displayValue(value))
+                                .font(.system(size: 17, weight: value == selection ? .semibold : .regular))
+                                .monospacedDigit()
+                                .foregroundStyle(value == selection ? DesignColors.textPrimary : DesignColors.textSecondary)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: rowHeight)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("\(title) \(displayValue(value))")
+                        .id(value)
+                    }
+                }
+                .scrollTargetLayout()
+                .padding(.vertical, rowHeight * 2)
+            }
+            .scrollIndicators(.hidden)
+            .scrollTargetBehavior(.viewAligned(limitBehavior: .alwaysByOne))
+            .scrollPosition(id: $centeredValue, anchor: .center)
+            .frame(height: rowHeight * 5)
+            .overlay {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(DesignColors.primary.opacity(0.10))
+                    .frame(height: rowHeight)
+                    .allowsHitTesting(false)
+            }
+            .onAppear { centeredValue = selection }
+            .onChange(of: centeredValue) { _, value in
+                guard let value, values.contains(value), selection != value else { return }
+                selection = value
+            }
+            .onChange(of: selection) { _, value in
+                if centeredValue != value { centeredValue = value }
+            }
+        }
+        .frame(width: isPeriod ? 72 : 78)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(title)
+    }
+
+    private func displayValue(_ value: Int) -> String {
+        if isPeriod { return value == 0 ? "上午" : "下午" }
+        return String(format: "%02d", value)
+    }
+}
+
+private struct ScheduleStepButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(isEnabled ? DesignColors.primary : DesignColors.textSecondary)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(DesignColors.primary.opacity(configuration.isPressed ? 0.18 : 0.08))
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .opacity(isEnabled ? 1 : 0.5)
     }
 }
 
