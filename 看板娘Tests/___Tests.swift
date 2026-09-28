@@ -193,6 +193,10 @@ struct AgentFoundationTests {
         #expect(skill.instruction == "上海")
         #expect(skill.invocation == AgentInvocation(kind: .skill, name: "weather"))
 
+        let scheduledSkill = AgentInvocationParser.submission(from: "$weather", options: options)
+        #expect(!scheduledSkill.instruction.isEmpty)
+        #expect(scheduledSkill.invocation == AgentInvocation(kind: .skill, name: "weather"))
+
         let unknown = AgentInvocationParser.submission(from: "/unknown 保持原样", options: options)
         #expect(unknown.instruction == "/unknown 保持原样")
         #expect(unknown.invocation == nil)

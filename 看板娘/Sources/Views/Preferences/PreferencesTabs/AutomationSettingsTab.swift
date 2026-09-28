@@ -5,6 +5,7 @@
 //  自动化流程设置页
 //
 
+import AppKit
 import SwiftUI
 
 struct AutomaticExecutionSettingsTab: View {
@@ -72,6 +73,10 @@ struct AutomationSettingsTab: View {
 
     @State private var selectedAutomationID: UUID?
     @State private var draft = AutomationDraft()
+    @FocusState private var isPromptFocused: Bool
+    @State private var invocationOptions: [AgentInvocationOption] = []
+    @State private var invocationSelection = 0
+    @State private var invocationPickerSuppressed = false
 
     private var selectedAutomation: AutomationFlow? {
         guard let selectedAutomationID else { return store.automations.first }
@@ -94,9 +99,18 @@ struct AutomationSettingsTab: View {
         }
         .onAppear {
             selectIfNeeded()
+            refreshInvocationOptions()
         }
         .onChange(of: store.automations) { _, _ in
             selectIfNeeded()
+        }
+        .onChange(of: draft.prompt) { oldValue, newValue in
+            guard oldValue != newValue else { return }
+            invocationSelection = 0
+            invocationPickerSuppressed = false
+            if AgentInvocationParser.query(in: newValue) != nil {
+                refreshInvocationOptions()
+            }
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("计划任务设置")
@@ -222,6 +236,46 @@ struct AutomationSettingsTab: View {
                                 RoundedRectangle(cornerRadius: 18, style: .continuous)
                                     .stroke(DesignColors.border.opacity(0.7), lineWidth: 1)
                             )
+                            .focused($isPromptFocused)
+                            .onMoveCommand { direction in
+                                switch direction {
+                                case .up: moveInvocationSelection(-1)
+                                case .down: moveInvocationSelection(1)
+                                default: break
+                                }
+                            }
+                            .onExitCommand {
+                                if activeInvocationQuery != nil {
+                                    invocationPickerSuppressed = true
+                                }
+                            }
+                            .onKeyPress(keys: [.return, .tab]) { _ in
+                                guard activeInvocationQuery != nil,
+                                      !isComposingPrompt,
+                                      filteredInvocationOptions.indices.contains(invocationSelection) else {
+                                    return .ignored
+                                }
+                                selectInvocation(filteredInvocationOptions[invocationSelection])
+                                return .handled
+                            }
+                            .overlay(alignment: .topLeading) {
+                                if let query = activeInvocationQuery {
+                                    let pickerHeight = AgentInvocationPicker.preferredHeight(
+                                        optionCount: filteredInvocationOptions.count
+                                    )
+                                    AgentInvocationPicker(
+                                        kind: query.kind,
+                                        options: filteredInvocationOptions,
+                                        selectedIndex: $invocationSelection,
+                                        compact: false,
+                                        onSelect: selectInvocation
+                                    )
+                                    .frame(height: pickerHeight)
+                                    .frame(maxWidth: .infinity)
+                                    .offset(y: -pickerHeight - DesignSpacing.sm)
+                                }
+                            }
+                            .zIndex(1)
                     } else {
                         if runnableTriggers.isEmpty {
                             Text("暂无已启用且配置完整的触发器")
@@ -301,6 +355,36 @@ struct AutomationSettingsTab: View {
         automation.frequency = AutomationFrequency.from(kind: draft.frequencyKind, dayInterval: draft.dayInterval)
         automation.scheduledAt = draft.scheduledAt
         store.updateAutomation(automation)
+    }
+
+    private var activeInvocationQuery: AgentInvocationQuery? {
+        guard isPromptFocused, !invocationPickerSuppressed else { return nil }
+        return AgentInvocationParser.query(in: draft.prompt)
+    }
+
+    private var isComposingPrompt: Bool {
+        (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() ?? false
+    }
+
+    private var filteredInvocationOptions: [AgentInvocationOption] {
+        guard let query = activeInvocationQuery else { return [] }
+        return AgentInvocationParser.filteredOptions(for: query, in: invocationOptions)
+    }
+
+    private func refreshInvocationOptions() {
+        invocationOptions = AgentInvocationCatalog.options()
+    }
+
+    private func moveInvocationSelection(_ delta: Int) {
+        let count = filteredInvocationOptions.count
+        guard count > 0 else { return }
+        invocationSelection = (invocationSelection + delta + count) % count
+    }
+
+    private func selectInvocation(_ option: AgentInvocationOption) {
+        draft.prompt = AgentInvocationParser.replacingQuery(in: draft.prompt, with: option)
+        invocationPickerSuppressed = false
+        isPromptFocused = true
     }
 
     private func selectIfNeeded() {

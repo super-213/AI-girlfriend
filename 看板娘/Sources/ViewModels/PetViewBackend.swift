@@ -302,9 +302,16 @@ final class PetViewBackend: ObservableObject {
                 activeRequestID = nil
                 return
             }
+            let submission = AgentInvocationParser.submission(
+                from: prompt,
+                options: AgentInvocationCatalog.options()
+            )
             agentRuntime.startNewConversation()
             activeRequestKind = .automation
-            agentRuntime.send(prompt)
+            agentRuntime.send(
+                submission.instruction,
+                explicitInvocation: submission.invocation
+            )
         }
     }
 
