@@ -565,7 +565,7 @@ extension PreferencesView {
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = true
         panel.canChooseFiles = true
-        panel.allowedContentTypes = [.markdown]
+        panel.allowedContentTypes = [.folder, .markdown]
         panel.message = "选择一个或多个技能目录（根层级包含 SKILL.md），也兼容单个 .md 文件"
         
         panel.begin { response in
