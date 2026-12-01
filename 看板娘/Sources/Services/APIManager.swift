@@ -11,42 +11,46 @@ import SwiftUI
 @MainActor
 final class APIManager {
     // MARK: - 配置存储
-    
-    /// AI模型名称
-    @AppStorage("aiModel") private var aiModel = "glm-4v-flash"
-    
+
     /// 系统提示词
     @AppStorage("systemPrompt") private var systemPrompt = "你的名字叫布偶熊·觅语，用80%可爱和20%傲娇的风格回答问题，在回答问题前都要说：指挥官，你好。"
-    
-    /// API地址
-    @AppStorage("apiUrl") private var apiUrl = "https://open.bigmodel.cn/api/paas/v4/chat/completions"
-    
-    /// 服务提供商
-    @AppStorage("provider") private var provider = "zhipu"
-    
+
+    private let defaults: UserDefaults
+    private let keyStore: any APIKeyStoring
+    private let transport: any AgentHTTPTransport
     private static var contextWindowTokenCache: [String: Int] = [:]
+
+    init(
+        defaults: UserDefaults = .standard,
+        keyStore: any APIKeyStoring = KeychainAPIKeyStore.shared,
+        transport: any AgentHTTPTransport = URLSessionAgentHTTPTransport.shared
+    ) {
+        self.defaults = defaults
+        self.keyStore = keyStore
+        self.transport = transport
+    }
 
     // MARK: - 外部接口
 
     var contextWindowConfigurationIdentifier: String {
-        [provider, aiModel, apiUrl]
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-            .joined(separator: "|")
+        ModelConfigurationLibrary.storedMetadata(from: defaults)?.activeConfiguration?.connectionIdentifier
+            ?? legacyModelConfiguration.legacyConnectionIdentifier
     }
 
     func resolveContextWindowTokenCount(
+        for configuration: ModelConfiguration,
         completion: @escaping @MainActor @Sendable (Int?) -> Void
     ) {
-        let cacheKey = contextWindowConfigurationIdentifier
+        let cacheKey = configuration.connectionIdentifier
         if let cached = Self.contextWindowTokenCache[cacheKey] {
             completion(cached)
             return
         }
 
-        let model = aiModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard provider.caseInsensitiveCompare(ModelProvider.openAICompatible.rawValue) == .orderedSame,
-              let url = Self.qwenModelCatalogURL(chatCompletionsURL: apiUrl, model: model),
-              let apiKey = currentAPIKey() else {
+        let model = configuration.aiModel
+        guard configuration.provider.caseInsensitiveCompare(ModelProvider.openAICompatible.rawValue) == .orderedSame,
+              let url = Self.qwenModelCatalogURL(chatCompletionsURL: configuration.apiUrl, model: model),
+              !configuration.apiKey.isEmpty else {
             completion(nil)
             return
         }
@@ -55,7 +59,7 @@ final class APIManager {
         request.httpMethod = "GET"
         request.timeoutInterval = 5
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        request.setValue("Bearer \(configuration.apiKey)", forHTTPHeaderField: "Authorization")
 
         URLSession.shared.dataTask(with: request) { data, response, _ in
             let statusCode = (response as? HTTPURLResponse)?.statusCode
@@ -122,51 +126,66 @@ final class APIManager {
         return tokenCount
     }
     
-    /// Builds the provider-neutral Agent adapter for the active model profile.
-    var cacheMetricsIdentity: (provider: String, model: String) {
-        (provider, aiModel)
-    }
-
-    func makeAgentModelProvider() -> any AgentModelProvider {
-        let kind = ModelProvider(rawValue: provider.lowercased()) ?? .openAICompatible
+    func makeAgentModelProvider(for profile: ModelConfiguration) -> any AgentModelProvider {
+        let kind = ModelProvider(rawValue: profile.provider.lowercased()) ?? .openAICompatible
         let endpoint = (kind == .openAICompatible
-            ? OpenAICompatibleURL.chatEndpoint(from: apiUrl)
-            : URL(string: apiUrl.trimmingCharacters(in: .whitespacesAndNewlines)))
+            ? OpenAICompatibleURL.chatEndpoint(from: profile.apiUrl)
+            : URL(string: profile.apiUrl))
             ?? URL(string: "http://127.0.0.1/invalid")!
         let configuration = AgentProviderConfiguration(
-            id: contextWindowConfigurationIdentifier,
+            id: profile.connectionIdentifier,
             endpoint: endpoint,
-            model: aiModel.trimmingCharacters(in: .whitespacesAndNewlines),
-            apiKey: kind == .ollama ? nil : currentAPIKey()
+            model: profile.aiModel,
+            apiKey: kind == .ollama || profile.apiKey.isEmpty ? nil : profile.apiKey
         )
         switch kind {
         case .zhipu:
-            return ZhipuChatProvider(configuration: configuration)
+            return ZhipuChatProvider(configuration: configuration, transport: transport)
         case .ollama:
-            return OllamaChatProvider(configuration: configuration)
+            return OllamaChatProvider(configuration: configuration, transport: transport)
         case .openAICompatible:
             if endpoint.path.lowercased().hasSuffix("/responses") {
-                return OpenAIResponsesProvider(configuration: configuration)
+                return OpenAIResponsesProvider(configuration: configuration, transport: transport)
             }
-            return OpenAICompatibleChatProvider(configuration: configuration)
+            return OpenAICompatibleChatProvider(configuration: configuration, transport: transport)
         }
     }
 
-    private func currentAPIKey() -> String? {
-        let defaults = UserDefaults.standard
-        let legacyConfiguration = ModelConfiguration.migratedLegacy(
-            provider: provider,
-            aiModel: aiModel,
-            apiUrl: apiUrl,
+    func modelConfiguration(matching identifier: String? = nil) throws -> ModelConfiguration? {
+        let library: ModelConfigurationLibrary
+        if let stored = ModelConfigurationLibrary.storedMetadata(from: defaults),
+           defaults.string(forKey: "apiKey") == nil,
+           stored.configurations.allSatisfy({ $0.apiKey.isEmpty }) {
+            library = stored
+        } else {
+            library = try ModelConfigurationLibrary.load(
+                from: defaults,
+                legacyConfiguration: legacyModelConfiguration,
+                keyStore: keyStore
+            )
+        }
+        let selected: ModelConfiguration?
+        if let identifier {
+            let exact = library.configurations.first { $0.connectionIdentifier == identifier }
+            let legacyMatches = library.configurations.filter { $0.legacyConnectionIdentifier == identifier }
+            selected = exact ?? (legacyMatches.count == 1 ? legacyMatches.first : nil)
+        } else {
+            selected = library.activeConfiguration
+        }
+        guard var profile = selected else { return nil }
+        if profile.providerKind != .ollama, profile.apiKey.isEmpty {
+            profile.apiKey = try keyStore.apiKey(for: profile.id) ?? ""
+        }
+        return profile.normalized()
+    }
+
+    private var legacyModelConfiguration: ModelConfiguration {
+        ModelConfiguration.migratedLegacy(
+            provider: defaults.string(forKey: "provider") ?? "zhipu",
+            aiModel: defaults.string(forKey: "aiModel") ?? "glm-4v-flash",
+            apiUrl: defaults.string(forKey: "apiUrl") ?? "https://open.bigmodel.cn/api/paas/v4/chat/completions",
             apiKey: defaults.string(forKey: "apiKey") ?? ""
         )
-        guard let library = try? ModelConfigurationLibrary.load(
-            from: defaults,
-            legacyConfiguration: legacyConfiguration
-        ), let active = library.configurations.first(where: { $0.id == library.activeConfigurationID }) else {
-            return nil
-        }
-        return active.apiKey
     }
 
     // MARK: - Agent/Skill 注入

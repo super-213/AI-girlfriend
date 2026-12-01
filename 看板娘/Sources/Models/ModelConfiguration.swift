@@ -93,6 +93,18 @@ struct ModelConfiguration: Codable, Identifiable, Equatable {
         set { provider = newValue.rawValue }
     }
 
+    var connectionIdentifier: String {
+        [id, provider, aiModel, apiUrl]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .joined(separator: "|")
+    }
+
+    var legacyConnectionIdentifier: String {
+        [provider, aiModel, apiUrl]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .joined(separator: "|")
+    }
+
     var isValid: Bool {
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedModel = aiModel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -180,23 +192,27 @@ struct ModelConfigurationLibrary: Equatable {
     var configurations: [ModelConfiguration]
     var activeConfigurationID: String
 
+    var activeConfiguration: ModelConfiguration? {
+        configurations.first { $0.id == activeConfigurationID }
+    }
+
+    static func storedMetadata(from defaults: UserDefaults) -> ModelConfigurationLibrary? {
+        guard let data = defaults.data(forKey: configurationsKey),
+              let configurations = try? JSONDecoder().decode([ModelConfiguration].self, from: data),
+              let first = configurations.first else { return nil }
+        let storedActiveID = defaults.string(forKey: activeConfigurationIDKey)
+        let activeID = configurations.first { $0.id == storedActiveID }?.id ?? first.id
+        return ModelConfigurationLibrary(configurations: configurations, activeConfigurationID: activeID)
+    }
+
     static func load(
         from defaults: UserDefaults = .standard,
         legacyConfiguration: ModelConfiguration,
         keyStore: APIKeyStoring = KeychainAPIKeyStore.shared
     ) throws -> ModelConfigurationLibrary {
         let library: ModelConfigurationLibrary
-        if let data = defaults.data(forKey: configurationsKey),
-           let configurations = try? JSONDecoder().decode([ModelConfiguration].self, from: data),
-           !configurations.isEmpty {
-            let storedActiveID = defaults.string(forKey: activeConfigurationIDKey)
-            let activeID = storedActiveID.flatMap { candidate in
-                configurations.contains(where: { $0.id == candidate }) ? candidate : nil
-            } ?? configurations[0].id
-            library = ModelConfigurationLibrary(
-                configurations: configurations,
-                activeConfigurationID: activeID
-            )
+        if let stored = storedMetadata(from: defaults) {
+            library = stored
         } else {
             let migrated = legacyConfiguration.normalized()
             library = ModelConfigurationLibrary(

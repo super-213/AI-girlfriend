@@ -70,6 +70,12 @@ typealias AgentSessionFactory = @MainActor @Sendable (AgentSessionSnapshot) -> a
 /// Application facade backed by AgentRunner and one authoritative AgentSession.
 @MainActor
 final class AgentRuntime {
+    private struct RunModel {
+        let runner: AgentRunner
+        let identifier: String
+        let profile: ModelConfiguration?
+    }
+
     let events: AsyncStream<AgentRuntimeEvent>
     var additionalSystemContext: String?
     var projectID: UUID?
@@ -80,17 +86,18 @@ final class AgentRuntime {
     private(set) var sessionSnapshot: AgentSessionSnapshot
 
     private let apiManager: any AgentContextWindowClient
-    private let cacheMetricsIdentity: (provider: String, model: String)?
+    private let modelProviderOverride: (any AgentModelProvider)?
+    private let tracer: any AgentTracer
     private let registry: AgentToolRegistry
     private let systemPromptProvider: @MainActor @Sendable () -> String
     private let enabledSkillNameResolver: @MainActor @Sendable (String) -> String?
     private let fallbackContextCompactionPolicy: AgentContextCompactionPolicy
     private let runConfiguration: RunConfiguration
-    private let runner: AgentRunner
     private let sessionFactory: AgentSessionFactory
     private let eventContinuation: AsyncStream<AgentRuntimeEvent>.Continuation
 
     private var session: any AgentSession
+    private var activeModel: RunModel?
     private var activeRun: AgentRun<String>?
     private var eventTask: Task<Void, Never>?
     private var resultTask: Task<Void, Never>?
@@ -130,9 +137,8 @@ final class AgentRuntime {
         systemPromptProvider: @escaping @MainActor @Sendable () -> String
     ) {
         self.apiManager = apiManager
-        cacheMetricsIdentity = modelProvider == nil
-            ? (apiManager as? APIManager)?.cacheMetricsIdentity
-            : nil
+        modelProviderOverride = modelProvider
+        self.tracer = tracer
         self.registry = registry
         fallbackContextCompactionPolicy = contextCompactionPolicy
         self.runConfiguration = runConfiguration
@@ -149,18 +155,29 @@ final class AgentRuntime {
         )
         sessionSnapshot = initialSnapshot
         session = sessionFactory(initialSnapshot)
+    }
 
+    private func makeRunModel(restoring identifier: String? = nil) throws -> RunModel {
         let baseProvider: any AgentModelProvider
-        if let modelProvider {
+        let profile: ModelConfiguration?
+        if let modelProvider = modelProviderOverride {
             baseProvider = modelProvider
+            profile = nil
         } else if let manager = apiManager as? APIManager {
-            baseProvider = manager.makeAgentModelProvider()
+            guard let configuration = try manager.modelConfiguration(matching: identifier) else {
+                throw AgentError.invalidConfiguration(
+                    identifier == nil ? "无法读取当前模型配置" : "待确认操作原先使用的模型连接已更改或删除"
+                )
+            }
+            baseProvider = manager.makeAgentModelProvider(for: configuration)
+            profile = configuration
         } else if let legacyClient = apiManager as? any AgentModelClient {
             baseProvider = LegacyModelProvider(client: legacyClient)
+            profile = nil
         } else {
             preconditionFailure("AgentRuntime requires a model provider or AgentModelClient")
         }
-        let provider = ToolCallNormalizingModelProvider(base: baseProvider) { call in
+        let provider = ToolCallNormalizingModelProvider(base: baseProvider) { [registry, enabledSkillNameResolver] call in
             guard !registry.containsTool(named: call.name),
                   registry.containsTool(named: "read_skill"),
                   let canonicalName = enabledSkillNameResolver(call.name),
@@ -173,7 +190,11 @@ final class AgentRuntime {
             }
             return ToolCallItem(id: call.id, name: "read_skill", arguments: arguments)
         }
-        runner = AgentRunner(provider: provider, tracer: tracer)
+        return RunModel(
+            runner: AgentRunner(provider: provider, tracer: tracer),
+            identifier: profile?.connectionIdentifier ?? apiManager.contextWindowConfigurationIdentifier,
+            profile: profile
+        )
     }
 
     func send(
@@ -189,6 +210,7 @@ final class AgentRuntime {
         }
         do {
             try runConfiguration.validate()
+            activeModel = try makeRunModel()
         } catch {
             eventContinuation.yield(.run(.runFailed(Self.agentError(from: error))))
             return
@@ -232,6 +254,29 @@ final class AgentRuntime {
             eventContinuation.yield(.run(.runFailed(.approvalStateInvalid)))
             return
         }
+        do {
+            activeModel = try makeRunModel(restoring: snapshot.providerConfigurationID)
+        } catch {
+            let failure = Self.agentError(from: error)
+            // Close the interrupted tool calls so future requests have a complete conversation history.
+            let completedCallIDs = Set(snapshot.items.compactMap { item -> String? in
+                guard case .toolResult(let result) = item else { return nil }
+                return result.toolCallID
+            })
+            for call in state.pendingToolCalls where !completedCallIDs.contains(call.id) {
+                sessionSnapshot.items.append(.toolResult(ToolResultItem(
+                    toolCallID: call.id,
+                    toolName: call.name,
+                    content: failure.localizedDescription,
+                    isError: true
+                )))
+            }
+            sessionSnapshot.pendingRunState = nil
+            session = sessionFactory(sessionSnapshot)
+            eventContinuation.yield(.sessionUpdated(sessionSnapshot))
+            eventContinuation.yield(.run(.runFailed(failure)))
+            return
+        }
         let agent = makeAgent()
         activeAgent = agent
         pendingRunState = state
@@ -249,6 +294,7 @@ final class AgentRuntime {
         resultTask?.cancel()
         (apiManager as? any AgentModelClient)?.cancelStreamRequest()
         activeRun = nil
+        activeModel = nil
         eventTask = nil
         resultTask = nil
         activeAgent = nil
@@ -271,7 +317,7 @@ final class AgentRuntime {
         explicitInvocation: AgentInvocation?,
         token: UUID
     ) async {
-        guard runToken == token, isRunning else { return }
+        guard runToken == token, isRunning, let model = activeModel else { return }
 
         var preflightToolCalls: [ToolCallItem] = []
         if let explicitInvocation, explicitInvocation.kind == .skill {
@@ -287,12 +333,12 @@ final class AgentRuntime {
             preflightToolCalls = [forcedCompactionCall()]
         }
 
-        await resolveContextWindowIfNeeded(token: token)
+        await resolveContextWindowIfNeeded(model: model, token: token)
         guard runToken == token, isRunning else { return }
         let agent = makeAgent()
         activeAgent = agent
         bind(
-            runner.run(
+            model.runner.run(
                 agent: agent,
                 input: AgentInput(
                     text,
@@ -330,12 +376,14 @@ final class AgentRuntime {
                 let result = try await run.result.value
                 _ = await events.result
                 guard let self, self.runToken == token else { return }
-                await self.updateSessionSnapshot()
+                await self.updateSessionSnapshot(token: token)
+                guard self.runToken == token else { return }
                 self.pendingRunState = result.resumableState
                 self.pendingInterruption = result.interruptions.first
                 if result.resumableState == nil {
                     self.isRunning = false
                     self.activeRun = nil
+                    self.activeModel = nil
                     self.activeAgent = nil
                     self.eventContinuation.yield(.run(.runCompleted))
                 } else if let interruption = result.interruptions.first {
@@ -355,11 +403,11 @@ final class AgentRuntime {
             // Terminal and approval events are emitted only after the Session snapshot is current.
             break
         case .modelCompleted(let snapshot):
-            if let usage = snapshot.response.usage, let cacheMetricsIdentity {
+            if let usage = snapshot.response.usage, let profile = activeModel?.profile {
                 AgentCacheMetricsStore.record(
                     usage,
-                    provider: cacheMetricsIdentity.provider,
-                    model: cacheMetricsIdentity.model
+                    provider: profile.provider,
+                    model: profile.aiModel
                 )
             }
             eventContinuation.yield(.run(event))
@@ -370,6 +418,7 @@ final class AgentRuntime {
 
     private func resumePendingTool(with decision: ApprovalDecision) {
         guard isRunning,
+              let model = activeModel,
               let state = pendingRunState,
               let interruption = pendingInterruption,
               let agent = activeAgent else { return }
@@ -378,7 +427,7 @@ final class AgentRuntime {
         pendingInterruption = nil
         let token = runToken
         bind(
-            runner.resume(
+            model.runner.resume(
                 agent: agent,
                 from: state,
                 decisions: [interruption.id: decision],
@@ -450,19 +499,22 @@ final class AgentRuntime {
         )
     }
 
-    private func resolveContextWindowIfNeeded(token: UUID) async {
-        let identifier = apiManager.contextWindowConfigurationIdentifier
+    private func resolveContextWindowIfNeeded(model: RunModel, token: UUID) async {
+        let identifier = model.identifier
         if contextWindowLookupIdentifier != identifier {
             contextWindowLookupIdentifier = identifier
             didResolveContextWindow = false
             resolvedContextWindowTokenCount = nil
         }
         guard !didResolveContextWindow else { return }
-        let count = await withCheckedContinuation { continuation in
-            apiManager.resolveContextWindowTokenCount { continuation.resume(returning: $0) }
+        let count: Int? = await withCheckedContinuation { continuation in
+            if let profile = model.profile, let manager = apiManager as? APIManager {
+                manager.resolveContextWindowTokenCount(for: profile) { continuation.resume(returning: $0) }
+            } else {
+                apiManager.resolveContextWindowTokenCount { continuation.resume(returning: $0) }
+            }
         }
-        guard runToken == token,
-              apiManager.contextWindowConfigurationIdentifier == identifier else { return }
+        guard runToken == token else { return }
         didResolveContextWindow = true
         resolvedContextWindowTokenCount = count
     }
@@ -531,9 +583,11 @@ final class AgentRuntime {
 
     private func finishWithError(_ error: Error, token: UUID) async {
         guard runToken == token else { return }
-        await updateSessionSnapshot()
+        await updateSessionSnapshot(token: token)
+        guard runToken == token else { return }
         isRunning = false
         activeRun = nil
+        activeModel = nil
         activeAgent = nil
         pendingRunState = nil
         pendingInterruption = nil
@@ -546,13 +600,15 @@ final class AgentRuntime {
         resolvedContextWindowTokenCount = nil
     }
 
-    private func updateSessionSnapshot() async {
+    private func updateSessionSnapshot(token: UUID) async {
         do {
-            sessionSnapshot = try await session.snapshot(
+            let snapshot = try await session.snapshot(
                 createdAt: sessionSnapshot.createdAt,
                 agentID: "desktop-companion",
-                providerConfigurationID: apiManager.contextWindowConfigurationIdentifier
+                providerConfigurationID: activeModel?.identifier ?? sessionSnapshot.providerConfigurationID
             )
+            guard runToken == token else { return }
+            sessionSnapshot = snapshot
             eventContinuation.yield(.sessionUpdated(sessionSnapshot))
         } catch {
             // Runner already retains the in-memory result. Keep the last export if

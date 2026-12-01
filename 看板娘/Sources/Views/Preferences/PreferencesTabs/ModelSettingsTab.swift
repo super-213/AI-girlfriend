@@ -214,6 +214,7 @@ struct ModelSettingsTab: View {
                 },
                 onActivate: {
                     activeConfigurationID = configuration.wrappedValue.id
+                    onAutoSave()
                 },
                 onDuplicate: {
                     duplicate(configuration.wrappedValue)

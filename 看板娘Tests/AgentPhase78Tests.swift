@@ -41,6 +41,23 @@ struct AgentPhase78Tests {
         }
     }
 
+    private final class MemoryKeyStore: APIKeyStoring, @unchecked Sendable {
+        private let lock = NSLock()
+        private var keys: [String: String] = [:]
+
+        func apiKey(for configurationID: String) throws -> String? {
+            lock.withLock { keys[configurationID] }
+        }
+
+        func setAPIKey(_ apiKey: String, for configurationID: String) throws {
+            lock.withLock { keys[configurationID] = apiKey }
+        }
+
+        func removeAPIKey(for configurationID: String) throws {
+            lock.withLock { keys[configurationID] = nil }
+        }
+    }
+
     private final class FakeProvider: AgentModelProvider, @unchecked Sendable {
         let id = "phase-78-fake"
         let capabilities: ModelCapabilities
@@ -416,6 +433,105 @@ struct AgentPhase78Tests {
         #expect(response.toolCalls == [ToolCallItem(id: "call-1", name: "lookup", arguments: #"{"q":"x"}"#)])
         #expect(response.usage?.totalTokens == 6)
         #expect(response.usage?.cachedTokens == 2)
+    }
+
+    @Test(arguments: [false, true])
+    @MainActor
+    func modelSwitchAppliesToNextMessageAndKeepsPendingTurnOnOriginalConnection(restore: Bool) async throws {
+        let suite = "model-switch-\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let keyStore = MemoryKeyStore()
+        let qwen = ModelConfiguration(
+            name: "Qwen",
+            provider: "qwen",
+            aiModel: "qwen-plus",
+            apiUrl: "https://qwen.example/v1",
+            apiKey: "fake-qwen-key"
+        )
+        var openAI = ModelConfiguration(
+            name: "OpenAI",
+            provider: "qwen",
+            aiModel: "gpt-test",
+            apiUrl: "https://api.openai.com/v1",
+            apiKey: "fake-openai-key"
+        )
+        var library = ModelConfigurationLibrary(
+            configurations: [qwen, openAI],
+            activeConfigurationID: qwen.id
+        )
+        try library.save(to: defaults, keyStore: keyStore)
+        // Simulate a caller that still has the old single-profile preferences.
+        defaults.set(qwen.aiModel, forKey: "aiModel")
+        defaults.set(qwen.apiUrl, forKey: "apiUrl")
+
+        let transport = RecordingTransport(batches: [
+            [
+                #"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-1","function":{"name":"test_write","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
+                "data: [DONE]"
+            ],
+            [#"data: {"choices":[{"delta":{"content":"old turn finished"},"finish_reason":"stop"}]}"#, "data: [DONE]"],
+            [#"data: {"choices":[{"delta":{"content":"new model replied"},"finish_reason":"stop"}]}"#, "data: [DONE]"],
+            [#"data: {"choices":[{"delta":{"content":"new key works"},"finish_reason":"stop"}]}"#, "data: [DONE]"]
+        ])
+        let apiManager = APIManager(defaults: defaults, keyStore: keyStore, transport: transport)
+        let registry = AgentToolRegistry()
+        registry.register(AnyAgentTool<AppAgentContext>(
+            definition: ToolDefinition(name: "test_write", description: "Test approval"),
+            behavior: .mutating
+        ) { _, _ in
+            ToolInvocationOutput(content: "confirmed")
+        })
+        let firstRuntime = AgentRuntime(apiManager: apiManager, registry: registry) { "system" }
+        firstRuntime.send("first request")
+        try await waitForRuntime { firstRuntime.sessionSnapshot.pendingRunState != nil }
+        let saved = firstRuntime.sessionSnapshot
+        #expect(saved.providerConfigurationID == qwen.connectionIdentifier)
+
+        library.activeConfigurationID = openAI.id
+        try library.save(to: defaults, keyStore: keyStore)
+        let runtime: AgentRuntime
+        if restore {
+            runtime = AgentRuntime(apiManager: apiManager, registry: registry) { "system" }
+            runtime.restoreSession(saved)
+            #expect(runtime.isRunning)
+        } else {
+            runtime = firstRuntime
+        }
+        runtime.approvePendingTool()
+        try await waitForRuntime { !runtime.isRunning }
+        #expect(runtime.sessionSnapshot.providerConfigurationID == qwen.connectionIdentifier)
+
+        runtime.send("next request")
+        try await waitForRuntime { !runtime.isRunning }
+        #expect(runtime.sessionSnapshot.providerConfigurationID == openAI.connectionIdentifier)
+
+        openAI.apiKey = "fake-replaced-key"
+        library.configurations = [qwen, openAI]
+        try library.save(to: defaults, keyStore: keyStore)
+        runtime.send("after key edit")
+        try await waitForRuntime { !runtime.isRunning }
+
+        let requests = transport.requests()
+        #expect(requests.map { $0.url?.host } == ["qwen.example", "qwen.example", "api.openai.com", "api.openai.com"])
+        #expect(try requests.map { try Self.body($0)["model"] as? String } == ["qwen-plus", "qwen-plus", "gpt-test", "gpt-test"])
+        #expect(requests.map { $0.value(forHTTPHeaderField: "Authorization") } == [
+            "Bearer fake-qwen-key", "Bearer fake-qwen-key", "Bearer fake-openai-key", "Bearer fake-replaced-key"
+        ])
+        #expect(runtime.sessionSnapshot.sessionID == saved.sessionID)
+        #expect(runtime.sessionSnapshot.legacyMessages.filter { $0.role == .assistant }.compactMap(\.content) == [
+            "old turn finished", "new model replied", "new key works"
+        ])
+    }
+
+    @MainActor
+    private func waitForRuntime(until condition: () -> Bool) async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(5)
+        while !condition(), clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(condition())
     }
 
     @Test
