@@ -118,7 +118,9 @@ struct ChatCompletionProviderCodec: AgentProviderCodec {
             payload["top_p"] = 0.7
         }
         if !request.tools.isEmpty {
-            payload["tools"] = request.tools.map(AgentProviderWireSupport.toolJSON)
+            payload["tools"] = request.tools.map {
+                AgentProviderWireSupport.toolJSON($0, endpoint: configuration.endpoint)
+            }
             payload["tool_choice"] = "auto"
             if capabilities.supportsParallelTools { payload["parallel_tool_calls"] = true }
         }

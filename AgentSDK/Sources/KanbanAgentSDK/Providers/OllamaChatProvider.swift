@@ -82,7 +82,7 @@ struct OllamaProviderCodec: AgentProviderCodec {
             "options": ["temperature": 0.7, "top_p": 0.7]
         ]
         if !request.tools.isEmpty {
-            payload["tools"] = request.tools.map(AgentProviderWireSupport.toolJSON)
+            payload["tools"] = request.tools.map { AgentProviderWireSupport.toolJSON($0) }
         }
         if let output = request.outputSchema {
             payload["format"] = output.schema.foundationValue

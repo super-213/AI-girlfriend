@@ -333,13 +333,19 @@ enum AgentProviderWireSupport {
         request.model.modelID == "default" ? fallback : request.model.modelID
     }
 
-    static func toolJSON(_ tool: ToolDefinition) -> [String: Any] {
-        [
+    static func toolJSON(_ tool: ToolDefinition, endpoint: URL? = nil) -> [String: Any] {
+        var parameters = tool.parameters
+        if endpoint?.host?.lowercased() == "api.openai.com", case .object(var schema) = parameters {
+            // OpenAI Chat Completions rejects root anyOf. The original definition still validates tool calls locally.
+            schema.removeValue(forKey: "anyOf")
+            parameters = .object(schema)
+        }
+        return [
             "type": "function",
             "function": [
                 "name": tool.name,
                 "description": tool.description,
-                "parameters": tool.parameters.foundationValue
+                "parameters": parameters.foundationValue
             ]
         ]
     }
