@@ -114,17 +114,37 @@ final class AutomationStore: ObservableObject {
         }
 
         automations = decoded.map { automation in
-            guard automation.isEnabled,
-                  automation.nextRunAt == nil,
-                  automation.hasRunnableContent else {
-                return automation
-            }
-
+            guard automation.isEnabled, automation.hasRunnableContent else { return automation }
             var repaired = automation
-            repaired.nextRunAt = nextRunDate(for: repaired, from: Date())
+            if automation.nextRunAt == nil {
+                repaired.nextRunAt = nextRunDate(for: automation, from: Date())
+            } else if let corrected = correctedCalendarOccurrence(for: automation) {
+                repaired.nextRunAt = corrected
+            }
             return repaired
         }
         save()
+    }
+
+    private func correctedCalendarOccurrence(for automation: AutomationFlow) -> Date? {
+        let component: Calendar.Component
+        switch automation.frequency {
+        case .monthly: component = .month
+        case .yearly: component = .year
+        default: return nil
+        }
+        guard let stored = automation.nextRunAt,
+              let corrected = nextRunDate(for: automation, from: automation.updatedAt),
+              stored < corrected else { return nil }
+
+        // Match the old scheduler exactly so a deferred or overdue run keeps its deadline.
+        var previous = automation.scheduledAt
+        while previous <= automation.updatedAt {
+            guard let next = calendar.date(byAdding: component, value: 1, to: previous),
+                  next > previous else { return nil }
+            previous = next
+        }
+        return previous == stored ? corrected : nil
     }
 
     private func save() {

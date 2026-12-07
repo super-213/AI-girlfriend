@@ -155,8 +155,6 @@ final class PetViewBackend: ObservableObject {
         observeAutomationChanges()
         scheduleNextAutomationAction()
         startAssetRotation()
-        PetControlService.shared.register(petViewBackend: self)
-        AppWindowRouter.shared.register(petViewBackend: self)
     }
 
     deinit {
@@ -234,8 +232,8 @@ final class PetViewBackend: ObservableObject {
     }
 
     @discardableResult
-    func attachFiles(_ urls: [URL]) -> Int {
-        var added = 0
+    func attachFiles(_ urls: [URL], accessStore: AgentFileAccessStore = .shared) -> Int {
+        var addedURLs: [URL] = []
         for url in urls {
             guard url.isFileURL else { continue }
             let attachment = LocalFileAttachment(url: url)
@@ -243,14 +241,14 @@ final class PetViewBackend: ObservableObject {
                   !pendingAttachments.contains(where: { $0.path == attachment.path }),
                   pendingAttachments.count < 8 else { continue }
             pendingAttachments.append(attachment)
-            added += 1
+            addedURLs.append(url)
         }
-        if added > 0 {
-            AgentFileAccessStore.shared.grantSessionAccess(to: urls)
+        if !addedURLs.isEmpty {
+            accessStore.grantSessionAccess(to: addedURLs)
             noteUserActivity()
             stateCoordinator.send(.interaction(.attention, 1.2))
         }
-        return added
+        return addedURLs.count
     }
 
     func removeAttachment(id: UUID) {
@@ -265,10 +263,9 @@ final class PetViewBackend: ObservableObject {
         invocationOptions = AgentInvocationCatalog.options()
     }
 
-    func submitAutomation(_ automation: AutomationFlow) {
+    func submitAutomation(_ automation: AutomationFlow) throws {
         guard !isBusy else {
-            automationStore.markDeferred(automation)
-            return
+            throw PetControlError.busy("当前正在处理请求，稍后再试")
         }
 
         let runID = UUID()
@@ -294,13 +291,14 @@ final class PetViewBackend: ObservableObject {
                 streamedResponse = "自动化触发器执行失败：\(message)"
                 stateCoordinator.send(.automationFailed(runID, message))
                 activeRequestID = nil
+                throw PetControlError.unavailable(message)
             }
         } else {
             let prompt = automation.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !prompt.isEmpty else {
                 stateCoordinator.send(.automationFailed(runID, "自动化提示词为空"))
                 activeRequestID = nil
-                return
+                throw PetControlError.invalidInput("自动化提示词为空")
             }
             let submission = AgentInvocationParser.submission(
                 from: prompt,
@@ -313,6 +311,7 @@ final class PetViewBackend: ObservableObject {
                 explicitInvocation: submission.invocation
             )
         }
+        automationStore.markCompleted(automation)
     }
 
     func cancelActiveRequest() {
@@ -775,12 +774,14 @@ final class PetViewBackend: ObservableObject {
         guard let automation = automationStore.dueAutomations().sorted(by: {
             ($0.nextRunAt ?? .distantFuture) < ($1.nextRunAt ?? .distantFuture)
         }).first else { return }
-        guard !isBusy else {
+        do {
+            try submitAutomation(automation)
+        } catch let error as PetControlError where error.code == .busy {
             automationStore.markDeferred(automation)
-            return
+        } catch {
+            // A failed dispatch consumes this scheduled occurrence; only a busy pet retries it.
+            automationStore.markCompleted(automation)
         }
-        automationStore.markCompleted(automation)
-        submitAutomation(automation)
     }
 
     private var configuredBubbleDuration: TimeInterval {

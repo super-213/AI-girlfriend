@@ -71,7 +71,6 @@ struct AutomationSettingsTab: View {
     @ObservedObject var store: AutomationStore
     @ObservedObject var triggerStore: TriggerStore
 
-    @State private var selectedAutomationID: UUID?
     @State private var draft = AutomationDraft()
     @FocusState private var isPromptFocused: Bool
     @State private var invocationOptions: [AgentInvocationOption] = []
@@ -79,8 +78,7 @@ struct AutomationSettingsTab: View {
     @State private var invocationPickerSuppressed = false
 
     private var selectedAutomation: AutomationFlow? {
-        guard let selectedAutomationID else { return store.automations.first }
-        return store.automations.first { $0.id == selectedAutomationID }
+        store.automations.first { $0.id == draft.automationID }
     }
 
     var body: some View {
@@ -98,11 +96,11 @@ struct AutomationSettingsTab: View {
             .padding(LayoutConstants.horizontalPadding)
         }
         .onAppear {
-            selectIfNeeded()
+            draft.synchronize(with: store.automations)
             refreshInvocationOptions()
         }
-        .onChange(of: store.automations) { _, _ in
-            selectIfNeeded()
+        .onChange(of: store.automations) { previous, current in
+            draft.synchronize(with: current, previous: previous)
         }
         .onChange(of: draft.prompt) { oldValue, newValue in
             guard oldValue != newValue else { return }
@@ -174,7 +172,7 @@ struct AutomationSettingsTab: View {
                     triggerTitle: triggerTitle(for: automation.triggerId),
                     isSelected: automation.id == selectedAutomation?.id,
                     onSelect: {
-                        selectedAutomationID = automation.id
+                        guard draft.automationID != automation.id else { return }
                         draft = AutomationDraft(automation: automation)
                     },
                     onToggle: { enabled in
@@ -345,7 +343,6 @@ struct AutomationSettingsTab: View {
 
     private func addAutomation() {
         store.addAutomation()
-        selectedAutomationID = store.automations.first?.id
         if let automation = store.automations.first {
             draft = AutomationDraft(automation: automation)
         }
@@ -359,6 +356,7 @@ struct AutomationSettingsTab: View {
         automation.frequency = AutomationFrequency.from(kind: draft.frequencyKind, dayInterval: draft.dayInterval)
         automation.scheduledAt = draft.scheduledAt
         store.updateAutomation(automation)
+        draft = AutomationDraft(automation: automation)
     }
 
     private var activeInvocationQuery: AgentInvocationQuery? {
@@ -389,22 +387,6 @@ struct AutomationSettingsTab: View {
         draft.prompt = AgentInvocationParser.replacingQuery(in: draft.prompt, with: option)
         invocationPickerSuppressed = false
         isPromptFocused = true
-    }
-
-    private func selectIfNeeded() {
-        guard !store.automations.isEmpty else {
-            selectedAutomationID = nil
-            draft = AutomationDraft()
-            return
-        }
-
-        if selectedAutomation == nil {
-            selectedAutomationID = store.automations.first?.id
-        }
-
-        if let selectedAutomation {
-            draft = AutomationDraft(automation: selectedAutomation)
-        }
     }
 
     private var runnableTriggers: [TriggerDefinition] {
@@ -787,14 +769,15 @@ private struct ScheduleStepButtonStyle: ButtonStyle {
     }
 }
 
-private enum AutomationRunMode: String, CaseIterable, Identifiable {
+enum AutomationRunMode: String, CaseIterable, Identifiable {
     case prompt
     case trigger
 
     var id: String { rawValue }
 }
 
-private struct AutomationDraft {
+struct AutomationDraft: Equatable {
+    private(set) var automationID: UUID?
     var title: String = ""
     var prompt: String = ""
     var runMode: AutomationRunMode = .prompt
@@ -806,6 +789,7 @@ private struct AutomationDraft {
     init() {}
 
     init(automation: AutomationFlow) {
+        automationID = automation.id
         title = automation.title
         prompt = automation.prompt
         if let triggerId = automation.triggerId {
@@ -819,6 +803,17 @@ private struct AutomationDraft {
         scheduledAt = automation.scheduledAt
         if case let .everyNDays(interval) = automation.frequency {
             dayInterval = AutomationFrequency.clampedDayInterval(interval)
+        }
+    }
+
+    mutating func synchronize(with current: [AutomationFlow], previous: [AutomationFlow] = []) {
+        guard let selected = current.first(where: { $0.id == automationID }) else {
+            self = current.first.map(AutomationDraft.init(automation:)) ?? AutomationDraft()
+            return
+        }
+        if let original = previous.first(where: { $0.id == automationID }),
+           self == AutomationDraft(automation: original) {
+            self = AutomationDraft(automation: selected)
         }
     }
 

@@ -104,23 +104,23 @@ enum AutomationFrequency: Codable, Equatable, Hashable {
             return nextFixedIntervalDate(after: date, anchoredAt: anchor, interval: 60 * 60)
         case .daily:
             return nextCalendarDate(after: date, anchoredAt: anchor) {
-                calendar.date(byAdding: .day, value: 1, to: $0)
+                calendar.date(byAdding: .day, value: $0, to: anchor)
             }
         case let .everyNDays(interval):
             return nextCalendarDate(after: date, anchoredAt: anchor) {
-                calendar.date(byAdding: .day, value: Self.clampedDayInterval(interval), to: $0)
+                calendar.date(byAdding: .day, value: $0 * Self.clampedDayInterval(interval), to: anchor)
             }
         case .weekly:
             return nextCalendarDate(after: date, anchoredAt: anchor) {
-                calendar.date(byAdding: .weekOfYear, value: 1, to: $0)
+                calendar.date(byAdding: .weekOfYear, value: $0, to: anchor)
             }
         case .monthly:
             return nextCalendarDate(after: date, anchoredAt: anchor) {
-                calendar.date(byAdding: .month, value: 1, to: $0)
+                calendar.date(byAdding: .month, value: $0, to: anchor)
             }
         case .yearly:
             return nextCalendarDate(after: date, anchoredAt: anchor) {
-                calendar.date(byAdding: .year, value: 1, to: $0)
+                calendar.date(byAdding: .year, value: $0, to: anchor)
             }
         }
     }
@@ -136,14 +136,12 @@ enum AutomationFrequency: Codable, Equatable, Hashable {
     private func nextCalendarDate(
         after date: Date,
         anchoredAt anchor: Date,
-        advancingBy advance: (Date) -> Date?
+        occurrence: (Int) -> Date?
     ) -> Date? {
         guard anchor <= date else { return anchor }
 
-        var candidate = anchor
-        for _ in 0..<10_000 {
-            guard let next = advance(candidate) else { return nil }
-            candidate = next
+        for offset in 1...10_000 {
+            guard let candidate = occurrence(offset) else { return nil }
             if candidate > date {
                 return candidate
             }

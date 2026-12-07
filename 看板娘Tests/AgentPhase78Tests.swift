@@ -45,8 +45,17 @@ struct AgentPhase78Tests {
         private let lock = NSLock()
         private var keys: [String: String] = [:]
 
+        private var unavailable = false
+
+        func setUnavailable(_ value: Bool) {
+            lock.withLock { unavailable = value }
+        }
+
         func apiKey(for configurationID: String) throws -> String? {
-            lock.withLock { keys[configurationID] }
+            try lock.withLock {
+                if unavailable { throw APIKeyStoreError.keychainFailure(-25308) }
+                return keys[configurationID]
+            }
         }
 
         func setAPIKey(_ apiKey: String, for configurationID: String) throws {
@@ -435,9 +444,11 @@ struct AgentPhase78Tests {
         #expect(response.usage?.cachedTokens == 2)
     }
 
-    @Test(arguments: [false, true])
+    enum ApprovalRestore: CaseIterable { case live, restored, lockedKeychain }
+
+    @Test(arguments: ApprovalRestore.allCases)
     @MainActor
-    func modelSwitchAppliesToNextMessageAndKeepsPendingTurnOnOriginalConnection(restore: Bool) async throws {
+    func modelSwitchAppliesToNextMessageAndKeepsPendingTurnOnOriginalConnection(restore: ApprovalRestore) async throws {
         let suite = "model-switch-\(UUID())"
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -491,10 +502,18 @@ struct AgentPhase78Tests {
         library.activeConfigurationID = openAI.id
         try library.save(to: defaults, keyStore: keyStore)
         let runtime: AgentRuntime
-        if restore {
+        if restore != .live {
+            keyStore.setUnavailable(restore == .lockedKeychain)
             runtime = AgentRuntime(apiManager: apiManager, registry: registry) { "system" }
             runtime.restoreSession(saved)
             #expect(runtime.isRunning)
+            if restore == .lockedKeychain {
+                runtime.approvePendingTool()
+                #expect(runtime.sessionSnapshot == saved)
+                #expect(runtime.isRunning)
+                #expect(transport.requests().count == 1)
+                keyStore.setUnavailable(false)
+            }
         } else {
             runtime = firstRuntime
         }

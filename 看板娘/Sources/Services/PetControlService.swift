@@ -328,7 +328,7 @@ final class PetControlService: PetControlling {
     private let keyStore: APIKeyStoring
     private let auditLogger = PetControlAuditLogger()
 
-    private init(
+    init(
         automationStore: AutomationStore = .shared,
         defaults: UserDefaults = .standard,
         keyStore: APIKeyStoring = KeychainAPIKeyStore.shared
@@ -349,7 +349,7 @@ final class PetControlService: PetControlling {
                 throw PetControlError.invalidInput("消息内容不能为空")
             }
             let backend = try requireBackend()
-            guard !backend.isThinking, !backend.isExecutingCommand else {
+            guard !backend.isBusy else {
                 throw PetControlError.busy("当前正在处理请求，稍后再试")
             }
 
@@ -458,37 +458,21 @@ final class PetControlService: PetControlling {
     func runAutomation(_ request: RunAutomationRequest) throws -> AutomationRunResult {
         do {
             let backend = try requireBackend()
-            guard !backend.isThinking, !backend.isExecutingCommand else {
-                throw PetControlError.busy("当前正在处理请求，稍后再试")
-            }
-
-            let prompt: String
-            var automationToSubmit: AutomationFlow?
-            var automationID: UUID?
-
-            if let id = request.id {
+            let automationID = request.id
+            if let id = automationID {
                 guard let automation = automationStore.automation(id: id) else {
                     throw PetControlError.notFound("未找到指定自动化")
                 }
-                prompt = automation.prompt
-                automationID = automation.id
-                automationStore.markCompleted(automation)
-                automationToSubmit = automation
-            } else if let requestPrompt = request.prompt {
-                prompt = requestPrompt
+                try backend.submitAutomation(automation)
             } else {
-                throw PetControlError.invalidInput("必须提供自动化 id 或 prompt")
-            }
-
-            let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard automationToSubmit?.triggerId != nil || !trimmedPrompt.isEmpty else {
-                throw PetControlError.invalidInput("自动化提示词不能为空")
-            }
-
-            if let automationToSubmit {
-                backend.submitAutomation(automationToSubmit)
-            } else {
-                backend.submitExternalInput(trimmedPrompt)
+                guard let prompt = request.prompt?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !prompt.isEmpty else {
+                    throw PetControlError.invalidInput("必须提供自动化 id 或非空 prompt")
+                }
+                guard !backend.isBusy else {
+                    throw PetControlError.busy("当前正在处理请求，稍后再试")
+                }
+                backend.submitExternalInput(prompt)
             }
             let result = AutomationRunResult(
                 requestID: request.context.requestID,

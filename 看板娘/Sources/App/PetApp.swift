@@ -10,7 +10,12 @@ import AppKit
 
 @main
 struct PetApp: App {
-    @StateObject private var backend = PetViewBackend()
+    @StateObject private var backend: PetViewBackend = {
+        let backend = PetViewBackend()
+        PetControlService.shared.register(petViewBackend: backend)
+        AppWindowRouter.shared.register(petViewBackend: backend)
+        return backend
+    }()
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
 
     init() {

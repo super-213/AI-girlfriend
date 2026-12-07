@@ -250,16 +250,30 @@ final class AgentRuntime {
         guard let state = snapshot.pendingRunState else { return }
         guard snapshot.schemaVersion == AgentSessionSnapshot.currentSchemaVersion,
               state.schemaVersion == RunState.currentSchemaVersion,
-              state.sessionID == snapshot.sessionID else {
+              state.sessionID == snapshot.sessionID,
+              let interruption = state.interruptions.first else {
             eventContinuation.yield(.run(.runFailed(.approvalStateInvalid)))
             return
         }
+        activeAgent = makeAgent()
+        pendingRunState = state
+        pendingInterruption = interruption
+        isRunning = true
+        if restoredModel(for: state, interruption: interruption) != nil {
+            eventContinuation.yield(.run(.approvalRequired(interruption)))
+        }
+    }
+
+    private func restoredModel(for state: RunState, interruption: AgentInterruption) -> RunModel? {
+        if let activeModel { return activeModel }
         do {
-            activeModel = try makeRunModel(restoring: snapshot.providerConfigurationID)
-        } catch {
-            let failure = Self.agentError(from: error)
+            let model = try makeRunModel(restoring: sessionSnapshot.providerConfigurationID)
+            activeModel = model
+            return model
+        } catch AgentError.invalidConfiguration(let detail) {
+            let failure = AgentError.invalidConfiguration(detail)
             // Close the interrupted tool calls so future requests have a complete conversation history.
-            let completedCallIDs = Set(snapshot.items.compactMap { item -> String? in
+            let completedCallIDs = Set(sessionSnapshot.items.compactMap { item -> String? in
                 guard case .toolResult(let result) = item else { return nil }
                 return result.toolCallID
             })
@@ -271,20 +285,23 @@ final class AgentRuntime {
                     isError: true
                 )))
             }
+            cancel()
             sessionSnapshot.pendingRunState = nil
             session = sessionFactory(sessionSnapshot)
             eventContinuation.yield(.sessionUpdated(sessionSnapshot))
             eventContinuation.yield(.run(.runFailed(failure)))
-            return
+        } catch {
+            let retry = AgentInterruption(
+                id: interruption.id,
+                runID: interruption.runID,
+                toolCall: interruption.toolCall,
+                summary: "\(interruption.summary)\n暂时无法读取模型配置：\(error.localizedDescription)。恢复后请重试。",
+                riskLevel: interruption.riskLevel,
+                requestedAt: interruption.requestedAt
+            )
+            eventContinuation.yield(.run(.approvalRequired(retry)))
         }
-        let agent = makeAgent()
-        activeAgent = agent
-        pendingRunState = state
-        pendingInterruption = state.interruptions.first
-        isRunning = true
-        if let interruption = state.interruptions.first {
-            eventContinuation.yield(.run(.approvalRequired(interruption)))
-        }
+        return nil
     }
 
     func cancel() {
@@ -418,10 +435,10 @@ final class AgentRuntime {
 
     private func resumePendingTool(with decision: ApprovalDecision) {
         guard isRunning,
-              let model = activeModel,
               let state = pendingRunState,
               let interruption = pendingInterruption,
-              let agent = activeAgent else { return }
+              let agent = activeAgent,
+              let model = restoredModel(for: state, interruption: interruption) else { return }
 
         pendingRunState = nil
         pendingInterruption = nil
