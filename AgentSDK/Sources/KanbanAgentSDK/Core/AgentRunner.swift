@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 public struct AgentInput: Sendable, Equatable {
     public let text: String
@@ -247,6 +248,7 @@ public final class AgentRunner: AgentRunning, Sendable {
 
             var exposure = toolExposure(
                 for: startingAgent,
+                discoveryEnabled: configuration.toolDiscoveryEnabled,
                 initiallyAvailableToolNames: input.initiallyAvailableToolNames
             )
             exposure.restoreHostedTools(from: allItems)
@@ -324,6 +326,8 @@ public final class AgentRunner: AgentRunning, Sendable {
             throw AgentError.approvalStateInvalid
         }
         try validate(agent: activeAgent, configuration: configuration)
+        var configuration = configuration
+        configuration.toolDiscoveryEnabled = state.toolDiscoveryEnabled ?? configuration.toolDiscoveryEnabled
 
         let interruptionsByID = Dictionary(
             uniqueKeysWithValues: state.interruptions.map { ($0.id, $0) }
@@ -361,8 +365,10 @@ public final class AgentRunner: AgentRunning, Sendable {
                 agent: activeAgent,
                 exposure: toolExposure(
                     for: activeAgent,
+                    discoveryEnabled: configuration.toolDiscoveryEnabled,
                     loadedToolNames: state.loadedToolNames ?? [],
-                    initiallyAvailableToolNames: state.initiallyAvailableToolNames ?? []
+                    initiallyAvailableToolNames: state.initiallyAvailableToolNames ?? [],
+                    hostedSearchRejected: state.hostedSearchRejected ?? false
                 ),
                 allowPendingCallsFromHost: state.turn == 0 || state.loadedToolNames == nil,
                 context: context,
@@ -506,23 +512,31 @@ public final class AgentRunner: AgentRunning, Sendable {
             )
             let modelResult: ModelStreamResult
             do {
-                modelResult = try await requestModel(
-                    ModelRequest(
-                        runID: runID,
-                        agentID: currentAgent.id,
-                        model: currentAgent.model,
-                        items: allItems,
-                        tools: exposure.requestDefinitions(modelToolDefinitions(for: currentAgent)),
-                        outputSchema: currentAgent.outputSchema,
-                        deferredToolNamespaces: exposure.hostedNamespaces
-                    ),
-                    configuration: configuration,
-                    trace: trace,
-                    span: modelSpan,
-                    events: events,
-                    outputGuardrails: currentAgent.outputGuardrails,
-                    guardrailContext: guardrailContext
-                )
+                while true {
+                    do {
+                        modelResult = try await requestModel(
+                            ModelRequest(
+                                runID: runID,
+                                agentID: currentAgent.id,
+                                model: currentAgent.model,
+                                items: allItems,
+                                tools: exposure.requestDefinitions(modelToolDefinitions(for: currentAgent)),
+                                outputSchema: currentAgent.outputSchema,
+                                deferredToolNamespaces: exposure.hostedNamespaces
+                            ),
+                            configuration: configuration,
+                            trace: trace,
+                            span: modelSpan,
+                            events: events,
+                            outputGuardrails: currentAgent.outputGuardrails,
+                            guardrailContext: guardrailContext,
+                            toolLoadingMode: exposure.mode
+                        )
+                        break
+                    } catch AgentError.modelRequestFailed(.hostedToolSearchUnsupported(_)) where exposure.usesHostedSearch {
+                        exposure.useLocalDiscoveryAfterRejection()
+                    }
+                }
                 let response = modelResult.response
                 if let usage = response.usage { await trace.record(.usage(usage), in: modelSpan) }
                 await trace.end(
@@ -573,7 +587,11 @@ public final class AgentRunner: AgentRunning, Sendable {
             ) {
                 currentAgent = target
                 try validate(agent: currentAgent, configuration: configuration)
-                exposure = toolExposure(for: currentAgent)
+                exposure = toolExposure(
+                    for: currentAgent,
+                    discoveryEnabled: configuration.toolDiscoveryEnabled,
+                    hostedSearchRejected: exposure.hostedSearchRejected
+                )
                 continue
             }
 
@@ -763,7 +781,9 @@ public final class AgentRunner: AgentRunning, Sendable {
                 sessionID: session.id,
                 loadedToolNames: allowCallsFromHost && turn > 0 ? nil : exposure.loadedToolNames,
                 initiallyAvailableToolNames: exposure.initiallyAvailableToolNames.isEmpty
-                    ? nil : exposure.initiallyAvailableToolNames
+                    ? nil : exposure.initiallyAvailableToolNames,
+                hostedSearchRejected: exposure.hostedSearchRejected ? true : nil,
+                toolDiscoveryEnabled: configuration.toolDiscoveryEnabled
             )
             try await persistInterrupted(items: allItems, state: state, session: session)
             for interruption in unresolved {
@@ -1201,13 +1221,30 @@ public final class AgentRunner: AgentRunning, Sendable {
         events: AsyncThrowingStream<AgentRunEvent, Error>.Continuation,
         outputGuardrails: [AnyOutputGuardrail<Context, Output>] = [],
         guardrailContext: AgentGuardrailContext<Context>? = nil,
-        emitTextDeltas: Bool = true
+        emitTextDeltas: Bool = true,
+        toolLoadingMode: ToolLoadingMode = .eager
     ) async throws -> ModelStreamResult {
         var lastError: Error?
         for attempt in 1...configuration.retryPolicy.maximumAttempts {
             do {
                 return try await withTimeout(configuration.modelTimeout, error: .modelTimedOut) {
+                    let started = ContinuousClock.now
+                    let requestBodySize = Mutex<Int?>(nil)
+                    var observedRequest = request
+                    observedRequest.observeRequestBody { size in requestBodySize.withLock { $0 = size } }
                     var completed: ModelResponse?
+                    var succeeded = false
+                    var receivedOutput = false
+                    defer {
+                        events.yield(.modelRequestMeasured(ModelRequestMeasurement(
+                            purpose: request.purpose,
+                            toolLoadingMode: toolLoadingMode,
+                            bodyBytes: requestBodySize.withLock { $0 },
+                            usage: completed?.usage,
+                            elapsed: started.duration(to: .now),
+                            completed: succeeded
+                        )))
+                    }
                     let canStreamSafely = emitTextDeltas && (
                         outputGuardrails.isEmpty
                             || outputGuardrails.allSatisfy { $0.streamingBufferSize != nil }
@@ -1216,64 +1253,70 @@ public final class AgentRunner: AgentRunning, Sendable {
                     var pendingText = ""
                     var emittedContext = ""
                     var streamedText = ""
-                    for try await event in self.provider.streamResponse(request: request) {
-                        try Task.checkCancellation()
-                        switch event {
-                        case .textDelta(let delta):
-                            guard canStreamSafely else { continue }
-                            streamedText += delta
-                            guard !outputGuardrails.isEmpty else {
-                                events.yield(.textDelta(delta))
-                                continue
-                            }
-                            pendingText += delta
-                            guard let guardrailContext else {
-                                throw AgentError.invalidConfiguration(
-                                    "增量输出 Guardrail 缺少运行上下文"
-                                )
-                            }
-                            let candidate = emittedContext + pendingText
-                            for guardrail in outputGuardrails {
-                                let result: GuardrailResult
-                                do {
-                                    let rawResult = try await guardrail.evaluateStreamingText(
-                                        context: guardrailContext,
-                                        text: candidate
-                                    ) ?? GuardrailResult(
-                                        action: .stop,
-                                        message: "输出 Guardrail 不支持增量校验"
-                                    )
-                                    result = self.decorate(
-                                        rawResult,
-                                        name: guardrail.name,
-                                        stage: .output
-                                    )
-                                } catch {
-                                    result = self.guardrailFailure(
-                                        name: guardrail.name,
-                                        stage: .output,
-                                        error: error
+                    do {
+                        for try await event in self.provider.streamResponse(request: observedRequest) {
+                            try Task.checkCancellation()
+                            receivedOutput = true
+                            switch event {
+                            case .textDelta(let delta):
+                                guard canStreamSafely else { continue }
+                                streamedText += delta
+                                guard !outputGuardrails.isEmpty else {
+                                    events.yield(.textDelta(delta))
+                                    continue
+                                }
+                                pendingText += delta
+                                guard let guardrailContext else {
+                                    throw AgentError.invalidConfiguration(
+                                        "增量输出 Guardrail 缺少运行上下文"
                                     )
                                 }
-                                guard result.action == .allow else {
-                                    events.yield(.guardrailEvaluated(result))
-                                    throw AgentError.guardrailTriggered(result)
+                                let candidate = emittedContext + pendingText
+                                for guardrail in outputGuardrails {
+                                    let result: GuardrailResult
+                                    do {
+                                        let rawResult = try await guardrail.evaluateStreamingText(
+                                            context: guardrailContext,
+                                            text: candidate
+                                        ) ?? GuardrailResult(
+                                            action: .stop,
+                                            message: "输出 Guardrail 不支持增量校验"
+                                        )
+                                        result = self.decorate(
+                                            rawResult,
+                                            name: guardrail.name,
+                                            stage: .output
+                                        )
+                                    } catch {
+                                        result = self.guardrailFailure(
+                                            name: guardrail.name,
+                                            stage: .output,
+                                            error: error
+                                        )
+                                    }
+                                    guard result.action == .allow else {
+                                        events.yield(.guardrailEvaluated(result))
+                                        throw AgentError.guardrailTriggered(result)
+                                    }
                                 }
+                                if pendingText.count > bufferSize {
+                                    let end = pendingText.index(
+                                        pendingText.endIndex,
+                                        offsetBy: -bufferSize
+                                    )
+                                    let safeText = String(pendingText[..<end])
+                                    pendingText = String(pendingText[end...])
+                                    events.yield(.textDelta(safeText))
+                                    emittedContext = String(
+                                        (emittedContext + safeText).suffix(bufferSize)
+                                    )
+                                }
+                            case .completed(let response): completed = response
                             }
-                            if pendingText.count > bufferSize {
-                                let end = pendingText.index(
-                                    pendingText.endIndex,
-                                    offsetBy: -bufferSize
-                                )
-                                let safeText = String(pendingText[..<end])
-                                pendingText = String(pendingText[end...])
-                                events.yield(.textDelta(safeText))
-                                emittedContext = String(
-                                    (emittedContext + safeText).suffix(bufferSize)
-                                )
-                            }
-                        case .completed(let response): completed = response
                         }
+                    } catch ModelProviderError.hostedToolSearchUnsupported(let detail) where receivedOutput {
+                        // An attempt that has produced model output cannot be retried as a rejected request.
+                        throw AgentError.modelRequestFailed(.unsupportedCapability(detail))
                     }
                     guard let completed else {
                         throw AgentError.modelRequestFailed(.invalidResponse("模型流未返回完成事件"))
@@ -1281,6 +1324,7 @@ public final class AgentRunner: AgentRunning, Sendable {
                     if canStreamSafely, !outputGuardrails.isEmpty, !pendingText.isEmpty {
                         events.yield(.textDelta(pendingText))
                     }
+                    succeeded = true
                     return ModelStreamResult(
                         response: completed,
                         didStreamText: canStreamSafely && streamedText == completed.content
@@ -1292,6 +1336,10 @@ public final class AgentRunner: AgentRunning, Sendable {
                 throw AgentError.guardrailTriggered(result)
             } catch AgentError.invalidConfiguration(let detail) {
                 throw AgentError.invalidConfiguration(detail)
+            } catch ModelProviderError.hostedToolSearchUnsupported(let detail) {
+                throw AgentError.modelRequestFailed(.hostedToolSearchUnsupported(detail))
+            } catch AgentError.modelRequestFailed(.unsupportedCapability(let detail)) {
+                throw AgentError.modelRequestFailed(.unsupportedCapability(detail))
             } catch {
                 lastError = error
                 if attempt < configuration.retryPolicy.maximumAttempts {
@@ -1340,14 +1388,17 @@ public final class AgentRunner: AgentRunning, Sendable {
 
     private func toolExposure<Context: Sendable, Output: Sendable>(
         for agent: AgentDefinition<Context, Output>,
+        discoveryEnabled: Bool,
         loadedToolNames: Set<String> = [],
-        initiallyAvailableToolNames: Set<String> = []
+        initiallyAvailableToolNames: Set<String> = [],
+        hostedSearchRejected: Bool = false
     ) -> ToolExposure {
         ToolExposure(
-            namespaces: agent.toolNamespaces,
+            namespaces: discoveryEnabled ? agent.toolNamespaces : [],
             supportsHostedSearch: provider.supportsHostedToolSearch(for: agent.model),
             loadedToolNames: loadedToolNames,
-            initiallyAvailableToolNames: initiallyAvailableToolNames
+            initiallyAvailableToolNames: initiallyAvailableToolNames,
+            hostedSearchRejected: hostedSearchRejected
         )
     }
 

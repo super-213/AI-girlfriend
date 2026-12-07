@@ -6,7 +6,9 @@ struct OpenAIResponsesStreamParser: AgentStreamParser {
     private var completed = false
 
     mutating func consume(line: String) throws -> [ModelStreamEvent] {
-        guard let json = try AgentProviderWireSupport.jsonObject(from: line) else { return [] }
+        guard let json = try AgentProviderWireSupport.jsonObject(
+            from: line, detectHostedSearchRejection: true
+        ) else { return [] }
         if json["__done"] as? Bool == true {
             guard completed else {
                 throw ModelProviderError.invalidResponse("Responses 流在 response.completed 前中断")
@@ -25,6 +27,10 @@ struct OpenAIResponsesStreamParser: AgentStreamParser {
             let detailValue = response?["error"] ?? response?["incomplete_details"]
             let detail = detailValue.map { AgentProviderWireSupport.diagnosticDescription($0) }
                 ?? "Responses 请求未完成"
+            if type == "response.failed",
+               AgentProviderWireSupport.rejectsHostedToolSearch(response?["error"] as? [String: Any]) {
+                throw ModelProviderError.hostedToolSearchUnsupported(detail)
+            }
             throw ModelProviderError.invalidResponse(detail)
         }
         guard type == "response.completed",
@@ -270,6 +276,7 @@ public struct OpenAIResponsesProvider: AgentModelProvider {
         guard (1...2).contains(components.count),
               let major = Int(components[0]),
               let minor = components.count == 2 ? Int(components[1]) : 0 else { return false }
+        guard !modelID.hasPrefix("gpt-5.4-nano") else { return false }
         return major > 5 || (major == 5 && minor >= 4)
     }
 

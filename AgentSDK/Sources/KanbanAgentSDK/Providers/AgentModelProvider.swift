@@ -10,6 +10,7 @@ public struct ModelRequest: Sendable {
     public let deferredToolNamespaces: [ToolNamespace]
     public let outputSchema: AgentOutputSchema?
     public let purpose: AgentRequestPurpose
+    private var requestBodyObserver: (@Sendable (Int) -> Void)?
 
     public init(
         runID: UUID,
@@ -29,6 +30,15 @@ public struct ModelRequest: Sendable {
         self.deferredToolNamespaces = deferredToolNamespaces
         self.outputSchema = outputSchema
         self.purpose = purpose
+    }
+
+    /// Reports the serialized request body size without exposing its contents.
+    public func reportRequestBodyBytes(_ bytes: Int) {
+        requestBodyObserver?(bytes)
+    }
+
+    mutating func observeRequestBody(_ observer: @escaping @Sendable (Int) -> Void) {
+        requestBodyObserver = observer
     }
 }
 

@@ -970,16 +970,35 @@ struct DialogChatView: View {
     private var cacheStatusHelp: String {
         let status = viewModel.cacheStatus
         let providerName = ModelProvider(rawValue: status.provider)?.displayName ?? status.provider
-        guard let metrics = status.metrics, let ratio = metrics.cacheHitRatio else {
-            return "\(providerName) · \(status.model)\n当前模型尚未返回缓存 token 统计。"
+        var lines = ["\(providerName) · \(status.model)"]
+        if let metrics = status.metrics, let ratio = metrics.cacheHitRatio {
+            lines.append("累计缓存命中率 \(ratio.formatted(.percent.precision(.fractionLength(1))))")
+            lines.append("缓存 \(metrics.cachedTokens.formatted()) / \(metrics.measuredPromptTokens.formatted()) 个提示 token")
+            lines.append("\(metrics.measuredRequestCount) / \(metrics.requestCount) 次请求提供缓存统计")
+        } else {
+            lines.append("当前模型尚未返回缓存 token 统计。")
         }
 
-        return """
-        累计缓存命中率 \(ratio.formatted(.percent.precision(.fractionLength(1))))
-        缓存 \(metrics.cachedTokens.formatted()) / \(metrics.measuredPromptTokens.formatted()) 个提示 token
-        \(metrics.measuredRequestCount) / \(metrics.requestCount) 次请求提供缓存统计
-        \(providerName) · \(status.model)
-        """
+        let cohorts = [
+            ("eager", "全量加载"), ("local", "本地发现"), ("hosted", "托管搜索"), ("fallback", "托管转本地")
+        ]
+        for (key, title) in cohorts {
+            guard let metrics = status.toolLoadingMetrics[key], metrics.runs > 0 else { continue }
+            let requests = Double(metrics.requestCount) / Double(metrics.runs)
+            lines.append("\(title) · \(metrics.runs) 轮 · 平均 \(requests.formatted(.number.precision(.fractionLength(1)))) 次请求/轮")
+            if let p95 = metrics.p95Milliseconds {
+                lines.append("最近 \(metrics.recentMilliseconds.count) 轮耗时 P95 \((p95 / 1_000).formatted(.number.precision(.fractionLength(2)))) 秒")
+            }
+            if metrics.measuredBodyCount > 0 {
+                let average = metrics.bodyBytes / metrics.measuredBodyCount
+                lines.append("平均请求体 \(average.formatted()) B（\(metrics.measuredBodyCount) 次）")
+            }
+            if metrics.measuredUncachedCount > 0 {
+                let average = metrics.uncachedTokens / metrics.measuredUncachedCount
+                lines.append("平均未缓存输入 \(average.formatted()) token（\(metrics.measuredUncachedCount) 次）")
+            }
+        }
+        return lines.joined(separator: "\n")
     }
 
     private var separatorColor: Color {

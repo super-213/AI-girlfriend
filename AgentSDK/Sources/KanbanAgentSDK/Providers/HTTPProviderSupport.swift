@@ -27,7 +27,7 @@ public final class URLSessionAgentHTTPTransport: AgentHTTPTransport, @unchecked 
 
     private let session: URLSession
     private let lock = NSLock()
-    private var tasks: [UUID: Task<Void, Never>] = [:]
+    private var tasks: [UUID: (id: UUID, task: Task<Void, Never>)] = [:]
 
     public init(session: URLSession = .shared) {
         self.session = session
@@ -38,63 +38,64 @@ public final class URLSessionAgentHTTPTransport: AgentHTTPTransport, @unchecked 
         runID: UUID
     ) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { continuation in
-            let task = Task {
-                defer { self.removeTask(runID: runID) }
-                do {
-                    let (bytes, response) = try await session.bytes(for: request)
-                    guard let http = response as? HTTPURLResponse else {
-                        throw ModelProviderError.invalidResponse("缺少 HTTP 响应")
-                    }
-                    guard 200..<300 ~= http.statusCode else {
-                        throw ModelProviderError.transport(
-                            await Self.httpFailure(http, bytes: bytes, request: request)
-                        )
-                    }
-                    for try await line in bytes.lines {
-                        try Task.checkCancellation()
-                        continuation.yield(line)
-                    }
-                    continuation.finish()
-                } catch is CancellationError {
-                    continuation.finish(throwing: AgentError.cancelled)
-                } catch {
-                    if Task.isCancelled {
+            let requestID = UUID()
+            let (task, previousTask) = lock.withLock {
+                let task = Task {
+                    defer { self.removeTask(runID: runID, requestID: requestID) }
+                    do {
+                        let (bytes, response) = try await session.bytes(for: request)
+                        guard let http = response as? HTTPURLResponse else {
+                            throw ModelProviderError.invalidResponse("缺少 HTTP 响应")
+                        }
+                        guard 200..<300 ~= http.statusCode else {
+                            throw await Self.httpFailure(http, bytes: bytes, request: request)
+                        }
+                        for try await line in bytes.lines {
+                            try Task.checkCancellation()
+                            continuation.yield(line)
+                        }
+                        continuation.finish()
+                    } catch is CancellationError {
                         continuation.finish(throwing: AgentError.cancelled)
-                    } else if error is ModelProviderError {
-                        continuation.finish(throwing: error)
-                    } else {
-                        continuation.finish(throwing: ModelProviderError.transport(
-                            Self.networkFailure(error, request: request)
-                        ))
+                    } catch {
+                        if Task.isCancelled {
+                            continuation.finish(throwing: AgentError.cancelled)
+                        } else if error is ModelProviderError {
+                            continuation.finish(throwing: error)
+                        } else {
+                            continuation.finish(throwing: ModelProviderError.transport(
+                                Self.networkFailure(error, request: request)
+                            ))
+                        }
                     }
                 }
+                let previous = tasks.updateValue((requestID, task), forKey: runID)
+                return (task, previous?.task)
             }
-            register(task, runID: runID)
-            continuation.onTermination = { @Sendable _ in
-                Task { await self.cancel(runID: runID) }
+            previousTask?.cancel()
+            continuation.onTermination = { @Sendable termination in
+                if case .cancelled = termination { task.cancel() }
             }
         }
     }
 
     public func cancel(runID: UUID) async {
         let task = lock.withLock { tasks.removeValue(forKey: runID) }
-        task?.cancel()
+        task?.task.cancel()
     }
 
-    private func register(_ task: Task<Void, Never>, runID: UUID) {
-        let previous = lock.withLock { tasks.updateValue(task, forKey: runID) }
-        previous?.cancel()
-    }
-
-    private func removeTask(runID: UUID) {
-        _ = lock.withLock { tasks.removeValue(forKey: runID) }
+    private func removeTask(runID: UUID, requestID: UUID) {
+        lock.withLock {
+            guard tasks[runID]?.id == requestID else { return }
+            tasks.removeValue(forKey: runID)
+        }
     }
 
     private static func httpFailure(
         _ response: HTTPURLResponse,
         bytes: URLSession.AsyncBytes,
         request: URLRequest
-    ) async -> String {
+    ) async -> ModelProviderError {
         let maximumBodyBytes = 64 * 1024
         var body = Data()
         var truncated = false
@@ -129,7 +130,13 @@ public final class URLSessionAgentHTTPTransport: AgentHTTPTransport, @unchecked 
             let failure = bodyReadError as NSError
             details.append("读取响应体失败：\(failure.domain) (\(failure.code))：\(failure.localizedDescription)")
         }
-        return redact(details.joined(separator: "\n"), request: request)
+        let detail = redact(details.joined(separator: "\n"), request: request)
+        if [400, 422].contains(response.statusCode),
+           let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any],
+           AgentProviderWireSupport.rejectsHostedToolSearch(json["error"] as? [String: Any]) {
+            return .hostedToolSearchUnsupported(detail)
+        }
+        return .transport(detail)
     }
 
     private static func networkFailure(_ error: Error, request: URLRequest) -> String {
@@ -205,6 +212,7 @@ final class HTTPAgentModelProvider: AgentModelProvider, @unchecked Sendable {
         } catch {
             return AsyncThrowingStream { $0.finish(throwing: error) }
         }
+        if let size = urlRequest.httpBody?.count { request.reportRequestBodyBytes(size) }
         let lines = transport.streamLines(request: urlRequest, runID: request.runID)
         return AsyncThrowingStream { continuation in
             let task = Task {
@@ -224,9 +232,8 @@ final class HTTPAgentModelProvider: AgentModelProvider, @unchecked Sendable {
                     continuation.finish(throwing: reportedError)
                 }
             }
-            continuation.onTermination = { @Sendable _ in
-                task.cancel()
-                Task { await self.transport.cancel(runID: request.runID) }
+            continuation.onTermination = { @Sendable termination in
+                if case .cancelled = termination { task.cancel() }
             }
         }
     }
@@ -243,6 +250,8 @@ final class HTTPAgentModelProvider: AgentModelProvider, @unchecked Sendable {
             return ModelProviderError.unavailable(SensitiveDataRedactor.redact(detail, secrets: secrets))
         case .unsupportedCapability(let detail):
             return ModelProviderError.unsupportedCapability(SensitiveDataRedactor.redact(detail, secrets: secrets))
+        case .hostedToolSearchUnsupported(let detail):
+            return ModelProviderError.hostedToolSearchUnsupported(SensitiveDataRedactor.redact(detail, secrets: secrets))
         case .invalidResponse(let detail):
             return ModelProviderError.invalidResponse(SensitiveDataRedactor.redact(detail, secrets: secrets))
         case .transport(let detail):
@@ -268,6 +277,10 @@ final class ToolCallNormalizingModelProvider: AgentModelProvider, @unchecked Sen
         self.normalize = normalize
         id = base.id
         capabilities = base.capabilities
+    }
+
+    func supportsHostedToolSearch(for model: AgentModelConfiguration) -> Bool {
+        base.supportsHostedToolSearch(for: model)
     }
 
     func streamResponse(request: ModelRequest) -> AsyncThrowingStream<ModelStreamEvent, Error> {
@@ -297,9 +310,8 @@ final class ToolCallNormalizingModelProvider: AgentModelProvider, @unchecked Sen
                     continuation.finish(throwing: error)
                 }
             }
-            continuation.onTermination = { @Sendable _ in
-                task.cancel()
-                Task { await self.base.cancel(runID: request.runID) }
+            continuation.onTermination = { @Sendable termination in
+                if case .cancelled = termination { task.cancel() }
             }
         }
     }
@@ -445,7 +457,7 @@ enum AgentProviderWireSupport {
         )
     }
 
-    static func jsonObject(from line: String) throws -> [String: Any]? {
+    static func jsonObject(from line: String, detectHostedSearchRejection: Bool = false) throws -> [String: Any]? {
         var value = line.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return nil }
         if value.hasPrefix(":") { return nil }
@@ -464,12 +476,29 @@ enum AgentProviderWireSupport {
         }
         if let error = json["error"] as? [String: Any] {
             let detail = diagnosticDescription(error)
+            if detectHostedSearchRejection, rejectsHostedToolSearch(error) {
+                throw ModelProviderError.hostedToolSearchUnsupported(detail)
+            }
             throw ModelProviderError.transport("Provider 返回错误：\(detail)")
         }
         if let error = json["error"] as? String, !error.isEmpty {
             throw ModelProviderError.transport(SensitiveDataRedactor.redact(error))
         }
         return json
+    }
+
+    static func rejectsHostedToolSearch(_ error: [String: Any]?) -> Bool {
+        guard let error, let message = (error["message"] as? String)?.lowercased() else { return false }
+        if let parameter = (error["param"] as? String)?.lowercased(),
+           parameter != "tools", parameter != "tool_search",
+           !(parameter.hasPrefix("tools") && parameter.hasSuffix(".type")) { return false }
+        let code = (error["code"] as? String)?.lowercased()
+        if code == "unsupported_tool_search" { return true }
+        guard message.contains("tool_search") else { return false }
+        if code == "unsupported_value" || code == "unsupported_tool" { return true }
+        if code == "invalid_value", message.hasPrefix("invalid value: 'tool_search'") { return true }
+        return ["not supported", "does not support", "unsupported", "unknown tool type", "unrecognized tool type"]
+            .contains { message.contains($0) }
     }
 
     static func diagnosticDescription(_ value: Any?) -> String {

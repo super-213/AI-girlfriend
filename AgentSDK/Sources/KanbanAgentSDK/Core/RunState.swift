@@ -21,6 +21,8 @@ public struct RunState: Codable, Equatable, Sendable {
     /// Nil for runs saved before tool discovery tracked the exposed definitions.
     public let loadedToolNames: Set<String>?
     public let initiallyAvailableToolNames: Set<String>?
+    public let hostedSearchRejected: Bool?
+    public let toolDiscoveryEnabled: Bool?
 
     public init(
         schemaVersion: Int = RunState.currentSchemaVersion,
@@ -39,7 +41,9 @@ public struct RunState: Codable, Equatable, Sendable {
         traceID: UUID,
         sessionID: String,
         loadedToolNames: Set<String>? = nil,
-        initiallyAvailableToolNames: Set<String>? = nil
+        initiallyAvailableToolNames: Set<String>? = nil,
+        hostedSearchRejected: Bool? = nil,
+        toolDiscoveryEnabled: Bool? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.runID = runID
@@ -58,13 +62,15 @@ public struct RunState: Codable, Equatable, Sendable {
         self.sessionID = sessionID
         self.loadedToolNames = loadedToolNames
         self.initiallyAvailableToolNames = initiallyAvailableToolNames
+        self.hostedSearchRejected = hostedSearchRejected
+        self.toolDiscoveryEnabled = toolDiscoveryEnabled
     }
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, runID, currentAgentID, turn, completedItems
         case pendingToolCalls, interruptions, approvalResolutionsByToolCallID
         case contextCompaction, providerContinuationID, rawResponses, usage, guardrailResults
-        case traceID, sessionID, loadedToolNames, initiallyAvailableToolNames
+        case traceID, sessionID, loadedToolNames, initiallyAvailableToolNames, hostedSearchRejected, toolDiscoveryEnabled
     }
 
     public init(from decoder: Decoder) throws {
@@ -104,5 +110,7 @@ public struct RunState: Codable, Equatable, Sendable {
             Set<String>.self,
             forKey: .initiallyAvailableToolNames
         )
+        hostedSearchRejected = try container.decodeIfPresent(Bool.self, forKey: .hostedSearchRejected)
+        toolDiscoveryEnabled = try container.decodeIfPresent(Bool.self, forKey: .toolDiscoveryEnabled)
     }
 }

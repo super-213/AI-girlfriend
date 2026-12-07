@@ -22,6 +22,26 @@ public struct ModelResponseSnapshot: Sendable, Equatable {
     public let response: ModelResponse
 }
 
+public enum ToolLoadingMode: String, Codable, Sendable {
+    case eager
+    case local
+    case hosted
+}
+
+public struct ModelRequestMeasurement: Sendable, Equatable {
+    public let purpose: AgentRequestPurpose
+    public let toolLoadingMode: ToolLoadingMode
+    public let bodyBytes: Int?
+    public let usage: AgentUsage?
+    public let elapsed: Duration
+    public let completed: Bool
+
+    public var uncachedInputTokens: Int? {
+        guard let usage, let cached = usage.cachedTokens else { return nil }
+        return max(usage.inputTokens - max(cached, 0), 0)
+    }
+}
+
 public struct HandoffEvent: Sendable, Equatable {
     public let sourceAgentID: String
     public let targetAgentID: String
@@ -63,6 +83,7 @@ public enum AgentRunEvent: Sendable, Equatable {
     case modelStarted(ModelRequestSnapshot)
     case textDelta(String)
     case modelCompleted(ModelResponseSnapshot)
+    case modelRequestMeasured(ModelRequestMeasurement)
     case toolCallStarted(ToolCallItem)
     case toolCallCompleted(ToolResultItem)
     case guardrailEvaluated(GuardrailResult)

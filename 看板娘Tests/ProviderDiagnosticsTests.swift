@@ -12,14 +12,18 @@ private final class DiagnosticURLProtocol: URLProtocol {
             client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
             return
         }
+        let rejectsSearch = url.path == "/responses"
         let response = HTTPURLResponse(
             url: url,
-            statusCode: 429,
+            statusCode: rejectsSearch ? 400 : 429,
             httpVersion: "HTTP/1.1",
             headerFields: ["x-request-id": "req-123", "retry-after": "30"]
         )!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(#"{"error":{"code":"quota_exceeded","message":"secret-token"}}"#.utf8))
+        let body = rejectsSearch
+            ? #"{"error":{"code":"unsupported_value","param":"tools[1].type","message":"tool_search is not supported."}}"#
+            : #"{"error":{"code":"quota_exceeded","message":"secret-token"}}"#
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
         client?.urlProtocolDidFinishLoading(self)
     }
 
@@ -49,6 +53,20 @@ struct ProviderDiagnosticsTests {
             #expect(message.contains("retry-after：30"))
             #expect(!message.contains("secret-token"))
             #expect(!message.contains("api_key="))
+        } catch {
+            Issue.record("错误类型不正确：\(error)")
+        }
+    }
+
+    @Test
+    func httpUnsupportedToolSearchReturnsADedicatedError() async {
+        let request = URLRequest(url: URL(string: "https://example.test/responses")!)
+        do {
+            for try await _ in transport().streamLines(request: request, runID: UUID()) {}
+            Issue.record("HTTP 400 应返回错误")
+        } catch ModelProviderError.hostedToolSearchUnsupported(let detail) {
+            #expect(detail.contains("HTTP 400"))
+            #expect(detail.contains("tool_search"))
         } catch {
             Issue.record("错误类型不正确：\(error)")
         }

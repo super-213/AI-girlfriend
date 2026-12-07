@@ -391,6 +391,104 @@ enum AgentCacheMetricsStore {
     }
 }
 
+struct AgentToolLoadingSample {
+    private var segmentStart: ContinuousClock.Instant? = .now
+    private var elapsed: Duration = .zero
+    private var modes: Set<ToolLoadingMode> = []
+    private(set) var requestCount = 0
+    private(set) var measuredBodyCount = 0
+    private(set) var bodyBytes = 0
+    private(set) var measuredUncachedCount = 0
+    private(set) var uncachedTokens = 0
+
+    var cohort: String? {
+        if modes.contains(.hosted), modes.contains(.local) { return "fallback" }
+        if modes.contains(.hosted) { return ToolLoadingMode.hosted.rawValue }
+        if modes.contains(.local) { return ToolLoadingMode.local.rawValue }
+        return modes.first?.rawValue
+    }
+
+    var elapsedMilliseconds: Double {
+        let activeElapsed = segmentStart.map { $0.duration(to: .now) } ?? .zero
+        let components = (elapsed + activeElapsed).components
+        return Double(components.seconds) * 1_000 + Double(components.attoseconds) / 1e15
+    }
+
+    mutating func pause() {
+        guard let segmentStart else { return }
+        elapsed += segmentStart.duration(to: .now)
+        self.segmentStart = nil
+    }
+
+    mutating func resume() {
+        if segmentStart == nil { segmentStart = .now }
+    }
+
+    mutating func record(_ measurement: ModelRequestMeasurement) {
+        if measurement.purpose == .conversation { modes.insert(measurement.toolLoadingMode) }
+        requestCount += 1
+        if let bytes = measurement.bodyBytes {
+            measuredBodyCount += 1
+            bodyBytes += bytes
+        }
+        if let tokens = measurement.uncachedInputTokens {
+            measuredUncachedCount += 1
+            uncachedTokens += tokens
+        }
+    }
+}
+
+struct AgentToolLoadingMetrics: Codable, Equatable {
+    var runs = 0
+    var requestCount = 0
+    var measuredBodyCount = 0
+    var bodyBytes = 0
+    var measuredUncachedCount = 0
+    var uncachedTokens = 0
+    private(set) var recentMilliseconds: [Double] = []
+
+    var p95Milliseconds: Double? {
+        let samples = recentMilliseconds.sorted()
+        guard !samples.isEmpty else { return nil }
+        let nearestRank = Int(ceil(Double(samples.count) * 0.95))
+        return samples[nearestRank - 1]
+    }
+
+    mutating func record(_ sample: AgentToolLoadingSample) {
+        runs += 1
+        requestCount += sample.requestCount
+        measuredBodyCount += sample.measuredBodyCount
+        bodyBytes += sample.bodyBytes
+        measuredUncachedCount += sample.measuredUncachedCount
+        uncachedTokens += sample.uncachedTokens
+        recentMilliseconds.append(sample.elapsedMilliseconds)
+        if recentMilliseconds.count > 100 {
+            recentMilliseconds.removeFirst(recentMilliseconds.count - 100)
+        }
+    }
+}
+
+enum AgentToolLoadingMetricsStore {
+    static let storageKey = "agent.toolLoadingMetrics.v1"
+    static let eagerBaselineKey = "agent.useEagerToolDefinitions"
+
+    @MainActor
+    static func record(
+        _ sample: AgentToolLoadingSample, provider: String, model: String, defaults: UserDefaults = .standard
+    ) {
+        guard let cohort = sample.cohort else { return }
+        let key = AgentCacheMetricsStore.metricKey(provider: provider, model: model)
+        var metrics = load(defaults: defaults)
+        metrics[key, default: [:]][cohort, default: AgentToolLoadingMetrics()].record(sample)
+        if let data = try? JSONEncoder().encode(metrics) { defaults.set(data, forKey: storageKey) }
+    }
+
+    static func load(defaults: UserDefaults = .standard) -> [String: [String: AgentToolLoadingMetrics]] {
+        guard let data = defaults.data(forKey: storageKey) else { return [:] }
+        return (try? JSONDecoder().decode([String: [String: AgentToolLoadingMetrics]].self, from: data)) ?? [:]
+    }
+}
+
 struct AgentToolExecutionResult: Equatable {
     let content: String
     let isError: Bool

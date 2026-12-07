@@ -104,6 +104,7 @@ final class AgentRuntime {
     private var activeAgent: AgentDefinition<AppAgentContext, String>?
     private var pendingRunState: RunState?
     private var pendingInterruption: AgentInterruption?
+    private var toolLoadingSample: AgentToolLoadingSample?
     private var runToken = UUID()
 
     private var contextWindowLookupIdentifier: String?
@@ -178,7 +179,8 @@ final class AgentRuntime {
             preconditionFailure("AgentRuntime requires a model provider or AgentModelClient")
         }
         let provider = ToolCallNormalizingModelProvider(base: baseProvider) { [registry, enabledSkillNameResolver] call in
-            guard !registry.containsTool(named: call.name),
+            guard call.namespace == nil,
+                  !registry.containsTool(named: call.name),
                   registry.containsTool(named: "read_skill"),
                   let canonicalName = enabledSkillNameResolver(call.name),
                   let data = try? JSONSerialization.data(
@@ -208,6 +210,7 @@ final class AgentRuntime {
             eventContinuation.yield(.run(.runFailed(.busy)))
             return
         }
+        let sample = AgentToolLoadingSample()
         do {
             try runConfiguration.validate()
             activeModel = try makeRunModel()
@@ -217,6 +220,7 @@ final class AgentRuntime {
         }
 
         isRunning = true
+        toolLoadingSample = sample
         let token = UUID()
         runToken = token
         let modelText = decoratedInput(text, explicitInvocation: explicitInvocation)
@@ -317,6 +321,7 @@ final class AgentRuntime {
         activeAgent = nil
         pendingRunState = nil
         pendingInterruption = nil
+        toolLoadingSample = nil
         isRunning = false
     }
 
@@ -400,12 +405,17 @@ final class AgentRuntime {
                 self.pendingRunState = result.resumableState
                 self.pendingInterruption = result.interruptions.first
                 if result.resumableState == nil {
+                    if let sample = self.toolLoadingSample, let profile = self.activeModel?.profile {
+                        AgentToolLoadingMetricsStore.record(sample, provider: profile.provider, model: profile.aiModel)
+                    }
+                    self.toolLoadingSample = nil
                     self.isRunning = false
                     self.activeRun = nil
                     self.activeModel = nil
                     self.activeAgent = nil
                     self.eventContinuation.yield(.run(.runCompleted))
                 } else if let interruption = result.interruptions.first {
+                    self.toolLoadingSample?.pause()
                     self.eventContinuation.yield(.run(.approvalRequired(interruption)))
                 }
             } catch {
@@ -421,6 +431,8 @@ final class AgentRuntime {
         case .approvalRequired, .runCompleted, .runFailed:
             // Terminal and approval events are emitted only after the Session snapshot is current.
             break
+        case .modelRequestMeasured(let measurement):
+            toolLoadingSample?.record(measurement)
         case .modelCompleted(let snapshot):
             if let usage = snapshot.response.usage, let profile = activeModel?.profile {
                 AgentCacheMetricsStore.record(
@@ -444,6 +456,7 @@ final class AgentRuntime {
 
         pendingRunState = nil
         pendingInterruption = nil
+        toolLoadingSample?.resume()
         let token = runToken
         bind(
             model.runner.resume(
@@ -487,6 +500,9 @@ final class AgentRuntime {
 
     private func effectiveRunConfiguration(forceCompaction: Bool) -> RunConfiguration {
         var configuration = runConfiguration
+        if UserDefaults.standard.bool(forKey: AgentToolLoadingMetricsStore.eagerBaselineKey) {
+            configuration.toolDiscoveryEnabled = false
+        }
         configuration.contextCompactionPolicy = fallbackContextCompactionPolicy.adaptingTrigger(
             to: resolvedContextWindowTokenCount
         )
@@ -611,6 +627,7 @@ final class AgentRuntime {
         activeAgent = nil
         pendingRunState = nil
         pendingInterruption = nil
+        toolLoadingSample = nil
         eventContinuation.yield(.run(.runFailed(Self.agentError(from: error))))
     }
 

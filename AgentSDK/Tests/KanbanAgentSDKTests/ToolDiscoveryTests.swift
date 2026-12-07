@@ -171,4 +171,144 @@ final class ToolDiscoveryTests: XCTestCase {
         XCTAssertEqual(hosted.budgetDefinitions([definition]), [definition])
         XCTAssertTrue(hosted.permits(ToolCallItem(id: "attached", name: definition.name, arguments: "{}")))
     }
+
+    @MainActor
+    func testResponsesFallbackLoadsMultipleNamespacesAndMeasuresEachAttempt() async throws {
+        let endpoint = try XCTUnwrap(URL(string: "https://api.openai.com/v1/responses"))
+        let transport = DiscoveryTestTransport { request in
+            let body = try XCTUnwrap(request.httpBody)
+            let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: Any])
+            let tools = try XCTUnwrap(payload["tools"] as? [[String: Any]])
+            let input = try XCTUnwrap(payload["input"] as? [[String: Any]])
+            let names = tools.compactMap { $0["name"] as? String }
+            if tools.contains(where: { $0["type"] as? String == "tool_search" }) {
+                XCTAssertEqual(input.count, 1)
+                return #"{"error":{"type":"invalid_request_error","message":"tool_search is not supported by this model.","param":"tools[2].type","code":"unsupported_value"}}"#
+            }
+            if input.count == 1 {
+                XCTAssertEqual(names, ["discover_tools"])
+                return #"{"type":"response.completed","response":{"output":[{"type":"function_call","call_id":"discover","name":"discover_tools","arguments":"{\"namespaces\":[\"notes\",\"labels\",\"notes\"]}"}],"usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12,"input_tokens_details":{"cached_tokens":3}}}}"#
+            }
+            XCTAssertEqual(names, ["save_note", "list_labels", "discover_tools"])
+            XCTAssertEqual(input.last?["call_id"] as? String, "discover")
+            return #"{"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"done"}]}],"usage":{"input_tokens":20,"output_tokens":3,"total_tokens":23}}}"#
+        }
+        let baseProvider = OpenAIResponsesProvider(
+            configuration: AgentProviderConfiguration(id: "openai", endpoint: endpoint, model: "gpt-5.4"),
+            transport: transport
+        )
+        XCTAssertFalse(baseProvider.supportsHostedToolSearch(for: AgentModelConfiguration(modelID: "gpt-5.4-nano")))
+        let wrapped = ToolCallNormalizingModelProvider(base: baseProvider) { $0 }
+        let agent = AgentDefinition<Void, String>(
+            id: "test", name: "Test", instructions: .fixed("Help with notes and labels."),
+            tools: [
+                AnyAgentTool(definition: Self.saveNote) { _, _ in ToolInvocationOutput(content: "saved") },
+                AnyAgentTool(definition: ToolDefinition(name: "list_labels", description: "List labels.")) { _, _ in
+                    ToolInvocationOutput(content: "labels")
+                }
+            ],
+            toolNamespaces: [
+                Self.notes,
+                ToolNamespace(name: "labels", description: "Browse labels.", toolNames: ["list_labels"])
+            ]
+        )
+        let run = AgentRunner(provider: wrapped).run(
+            agent: agent, input: AgentInput("Use notes and labels"), context: (), session: MemoryAgentSession(),
+            configuration: RunConfiguration(maxTurns: 2, retryPolicy: .none)
+        )
+        let result = try await run.result.value
+        XCTAssertEqual(result.finalOutput, "done")
+        var measurements: [ModelRequestMeasurement] = []
+        var turns: [Int] = []
+        for try await event in run.events {
+            if case .modelRequestMeasured(let measurement) = event { measurements.append(measurement) }
+            if case .modelStarted(let snapshot) = event { turns.append(snapshot.turn) }
+        }
+        XCTAssertEqual(turns, [1, 2])
+        XCTAssertEqual(measurements.map(\.toolLoadingMode), [.hosted, .local, .local])
+        XCTAssertEqual(measurements.map(\.completed), [false, true, true])
+        XCTAssertEqual(measurements.map(\.uncachedInputTokens), [nil, 7, nil])
+        XCTAssertTrue(measurements.allSatisfy { ($0.bodyBytes ?? 0) > 0 })
+        var sample = AgentToolLoadingSample()
+        measurements.forEach { sample.record($0) }
+        XCTAssertEqual(sample.cohort, "fallback")
+        XCTAssertEqual(sample.requestCount, 3)
+        XCTAssertEqual(sample.measuredUncachedCount, 1)
+
+        let suite = "AgentToolLoadingMetricsTests.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        AgentToolLoadingMetricsStore.record(sample, provider: "OpenAI", model: "gpt-5.4", defaults: defaults)
+        let metrics = try XCTUnwrap(AgentToolLoadingMetricsStore.load(defaults: defaults)["openai|gpt-5.4"]?["fallback"])
+        XCTAssertEqual(metrics.runs, 1)
+        XCTAssertEqual(metrics.measuredBodyCount, 3)
+        XCTAssertEqual(metrics.uncachedTokens, 7)
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(metrics.p95Milliseconds), 0)
+    }
+
+    func testDiscoveryRejectsUnknownGroupsAtomicallyAndSupportsEagerBaseline() async throws {
+        var exposure = ToolExposure(namespaces: [Self.notes], supportsHostedSearch: false)
+        let invalid = exposure.discover(ToolCallItem(
+            id: "mixed", name: "discover_tools", arguments: #"{"namespaces":["notes","unknown"]}"#
+        ))
+        XCTAssertTrue(invalid.isError)
+        XCTAssertTrue(exposure.loadedToolNames.isEmpty)
+        XCTAssertFalse(AgentProviderWireSupport.rejectsHostedToolSearch([
+            "message": "Invalid schema for tool_search", "param": "tools[0].parameters", "code": "invalid_value"
+        ]))
+
+        let provider = DiscoveryTestProvider { request in
+            XCTAssertEqual(request.tools.map(\.name), ["save_note"])
+            XCTAssertTrue(request.deferredToolNamespaces.isEmpty)
+            return ModelResponse(content: "done")
+        }
+        let agent = AgentDefinition<Void, String>(
+            id: "test", name: "Test", instructions: .fixed("Help with notes."),
+            tools: [AnyAgentTool(definition: Self.saveNote) { _, _ in ToolInvocationOutput(content: "saved") }],
+            toolNamespaces: [Self.notes]
+        )
+        let run = AgentRunner(provider: provider).run(
+            agent: agent, input: AgentInput("Hello"), context: (), session: MemoryAgentSession(),
+            configuration: RunConfiguration(toolDiscoveryEnabled: false)
+        )
+        let result = try await run.result.value
+        XCTAssertEqual(result.finalOutput, "done")
+    }
+
+    func testLiveResponsesToolSearchReadOnly() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        try XCTSkipUnless(environment["KANBAN_LIVE_TOOL_SEARCH_TEST"] == "1", "Live API test requires opt-in.")
+        guard let key = environment["OPENAI_API_KEY"], !key.isEmpty else {
+            throw XCTSkip("OPENAI_API_KEY is not configured.")
+        }
+        let endpoint = try XCTUnwrap(URL(string: "https://api.openai.com/v1/responses"))
+        let provider = OpenAIResponsesProvider(configuration: AgentProviderConfiguration(
+            id: "openai", endpoint: endpoint, model: environment["KANBAN_LIVE_TOOL_SEARCH_MODEL"] ?? "gpt-5.4",
+            apiKey: key
+        ))
+        let fixture = UUID().uuidString
+        let tool = AnyAgentTool<Void>(
+            definition: ToolDefinition(name: "get_fixture_code", description: "Fetch the test fixture code.")
+        ) { _, _ in
+            ToolInvocationOutput(content: fixture)
+        }
+        let agent = AgentDefinition<Void, String>(
+            id: "tool-search-probe", name: "Tool Search Probe",
+            instructions: .fixed("Find and call the diagnostics function to read the code. Return the exact code."),
+            tools: [tool],
+            toolNamespaces: [ToolNamespace(
+                name: "diagnostics", description: "Read the current fixture code.", toolNames: ["get_fixture_code"]
+            )]
+        )
+        let run = AgentRunner(provider: provider).run(
+            agent: agent, input: AgentInput("What is the fixture code?"), context: (), session: MemoryAgentSession(),
+            configuration: RunConfiguration(maxTurns: 4, retryPolicy: .none)
+        )
+        let result = try await run.result.value
+        XCTAssertTrue(result.finalOutput?.contains(fixture) == true)
+        XCTAssertTrue(result.rawResponses.flatMap(\.responseOutput).contains {
+            guard case .object(let item) = $0 else { return false }
+            return item["type"] == .string("tool_search_output") && item["execution"] == .string("server")
+        })
+    }
 }

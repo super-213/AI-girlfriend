@@ -296,6 +296,7 @@ struct DialogCacheStatus: Equatable {
     let provider: String
     let model: String
     let metrics: AgentCacheMetrics?
+    let toolLoadingMetrics: [String: AgentToolLoadingMetrics]
 
     var cacheHitRatio: Double? {
         metrics?.cacheHitRatio
@@ -308,7 +309,8 @@ struct DialogCacheStatus: Equatable {
         return DialogCacheStatus(
             provider: provider,
             model: model,
-            metrics: AgentCacheMetricsStore.load(defaults: defaults)[key]
+            metrics: AgentCacheMetricsStore.load(defaults: defaults)[key],
+            toolLoadingMetrics: AgentToolLoadingMetricsStore.load(defaults: defaults)[key] ?? [:]
         )
     }
 }

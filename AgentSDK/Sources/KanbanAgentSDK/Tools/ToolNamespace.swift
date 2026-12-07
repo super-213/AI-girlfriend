@@ -48,7 +48,8 @@ struct ToolExposure {
     static let discoveryName = "discover_tools"
 
     let namespaces: [ToolNamespace]
-    let usesHostedSearch: Bool
+    private(set) var usesHostedSearch: Bool
+    private(set) var hostedSearchRejected: Bool
     let initiallyAvailableToolNames: Set<String>
     private let namespaceByTool: [String: String]
     private(set) var loadedToolNames: Set<String>
@@ -57,7 +58,8 @@ struct ToolExposure {
         namespaces: [ToolNamespace],
         supportsHostedSearch: Bool,
         loadedToolNames: Set<String> = [],
-        initiallyAvailableToolNames: Set<String> = []
+        initiallyAvailableToolNames: Set<String> = [],
+        hostedSearchRejected: Bool = false
     ) {
         self.initiallyAvailableToolNames = initiallyAvailableToolNames.intersection(namespaces.flatMap(\.toolNames))
         self.namespaces = namespaces.compactMap { namespace in
@@ -65,7 +67,8 @@ struct ToolExposure {
             guard !deferred.isEmpty else { return nil }
             return ToolNamespace(name: namespace.name, description: namespace.description, toolNames: deferred)
         }
-        usesHostedSearch = supportsHostedSearch && !self.namespaces.isEmpty
+        self.hostedSearchRejected = hostedSearchRejected
+        usesHostedSearch = supportsHostedSearch && !hostedSearchRejected && !self.namespaces.isEmpty
         namespaceByTool = Dictionary(uniqueKeysWithValues: self.namespaces.flatMap { namespace in
             namespace.toolNames.map { ($0, namespace.name) }
         })
@@ -74,6 +77,15 @@ struct ToolExposure {
 
     var hostedNamespaces: [ToolNamespace] { usesHostedSearch ? namespaces : [] }
     var hasLocalDiscovery: Bool { !namespaces.isEmpty && !usesHostedSearch }
+    var mode: ToolLoadingMode {
+        if usesHostedSearch { return .hosted }
+        return hasLocalDiscovery ? .local : .eager
+    }
+
+    mutating func useLocalDiscoveryAfterRejection() {
+        usesHostedSearch = false
+        hostedSearchRejected = true
+    }
 
     var discoveryDefinition: ToolDefinition? {
         guard hasLocalDiscovery else { return nil }
@@ -81,18 +93,22 @@ struct ToolExposure {
         return ToolDefinition(
             name: Self.discoveryName,
             description: """
-            按任务选择一个工具组。调用成功后，下一轮会提供该组的函数和参数。
+            用 namespaces 一次选择完成任务需要的工具组。下一轮会提供所选工具的函数和参数。
             \(catalog)
             """,
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
-                    "namespace": .object([
-                        "type": .string("string"),
-                        "enum": .array(namespaces.map { .string($0.name) })
+                    "namespaces": .object([
+                        "type": .string("array"),
+                        "minItems": .number(1),
+                        "items": .object([
+                            "type": .string("string"),
+                            "enum": .array(namespaces.map { .string($0.name) })
+                        ])
                     ])
                 ]),
-                "required": .array([.string("namespace")]),
+                "required": .array([.string("namespaces")]),
                 "additionalProperties": .bool(false)
             ])
         )
@@ -120,21 +136,32 @@ struct ToolExposure {
     }
 
     mutating func discover(_ call: ToolCallItem) -> ToolResultItem {
-        struct Arguments: Decodable { let namespace: String }
-        guard let definition = discoveryDefinition else {
+        guard hasLocalDiscovery else {
             return discoveryError(call, AgentError.toolUnavailable(call.name).localizedDescription)
         }
         do {
-            try ToolArgumentValidator.validate(call.arguments, definition: definition)
-            let arguments = try JSONDecoder().decode(Arguments.self, from: Data(call.arguments.utf8))
-            guard let namespace = namespaces.first(where: { $0.name == arguments.namespace }) else {
-                return discoveryError(call, "未知工具组：\(arguments.namespace)")
+            guard let arguments = try JSONSerialization.jsonObject(with: Data(call.arguments.utf8)) as? [String: Any],
+                  arguments.count == 1 else {
+                return discoveryError(call, "请传入一个 namespaces 字符串数组。")
             }
-            loadedToolNames.formUnion(namespace.toolNames)
+            // Older model histories can still contain the singular argument.
+            let selectedNames = Set(
+                (arguments["namespaces"] as? [String]) ?? [arguments["namespace"] as? String].compactMap { $0 }
+            )
+            guard !selectedNames.isEmpty else {
+                return discoveryError(call, "namespaces 至少要包含一个工具组。")
+            }
+            let unknown = selectedNames.subtracting(namespaces.map(\.name))
+            guard unknown.isEmpty else {
+                return discoveryError(call, "未知工具组：\(unknown.sorted().joined(separator: ", "))")
+            }
+            let selected = namespaces.filter { selectedNames.contains($0.name) }
+            let tools = selected.flatMap(\.toolNames)
+            loadedToolNames.formUnion(tools)
             return ToolResultItem(
                 toolCallID: call.id,
                 toolName: call.name,
-                content: "已加载工具组 \(namespace.name)。下一轮可调用：\(namespace.toolNames.joined(separator: ", "))。",
+                content: "已加载工具组 \(selected.map(\.name).joined(separator: ", "))。下一轮可调用：\(tools.joined(separator: ", "))。",
                 isError: false
             )
         } catch {

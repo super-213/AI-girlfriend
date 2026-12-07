@@ -17,6 +17,7 @@ public struct RunConfiguration: Sendable {
     public var tracingEnabled: Bool
     public var contextCompactionPolicy: AgentContextCompactionPolicy?
     public var forceContextCompaction: Bool
+    public var toolDiscoveryEnabled: Bool
 
     public init(
         maxTurns: Int = 20,
@@ -26,7 +27,8 @@ public struct RunConfiguration: Sendable {
         retryPolicy: RetryPolicy = .standard,
         tracingEnabled: Bool = true,
         contextCompactionPolicy: AgentContextCompactionPolicy? = nil,
-        forceContextCompaction: Bool = false
+        forceContextCompaction: Bool = false,
+        toolDiscoveryEnabled: Bool = true
     ) {
         self.maxTurns = maxTurns
         self.modelTimeout = modelTimeout
@@ -36,6 +38,7 @@ public struct RunConfiguration: Sendable {
         self.tracingEnabled = tracingEnabled
         self.contextCompactionPolicy = contextCompactionPolicy
         self.forceContextCompaction = forceContextCompaction
+        self.toolDiscoveryEnabled = toolDiscoveryEnabled
     }
 
     public func validate() throws {
