@@ -5,17 +5,21 @@ public struct AgentInput: Sendable, Equatable {
     public let imagePaths: [String]
     public let followingItems: [AgentItem]
     public let preflightToolCalls: [ToolCallItem]
+    /// Registered tools the host explicitly wants available from the first model request.
+    public let initiallyAvailableToolNames: Set<String>
 
     public init(
         _ text: String,
         imagePaths: [String] = [],
         followingItems: [AgentItem] = [],
-        preflightToolCalls: [ToolCallItem] = []
+        preflightToolCalls: [ToolCallItem] = [],
+        initiallyAvailableToolNames: Set<String> = []
     ) {
         self.text = text
         self.imagePaths = imagePaths
         self.followingItems = followingItems
         self.preflightToolCalls = preflightToolCalls
+        self.initiallyAvailableToolNames = initiallyAvailableToolNames
     }
 }
 
@@ -241,11 +245,16 @@ public final class AgentRunner: AgentRunning, Sendable {
             newItems.append(contentsOf: guardrailResults.map { .guardrail(GuardrailItem(result: $0)) })
             allItems.append(contentsOf: newItems)
 
+            var exposure = toolExposure(
+                for: startingAgent,
+                initiallyAvailableToolNames: input.initiallyAvailableToolNames
+            )
+            exposure.restoreHostedTools(from: allItems)
             try await compactHistoryIfNeeded(
                 runID: runID,
                 agentID: startingAgent.id,
                 model: startingAgent.model,
-                tools: startingAgent.tools.map(\.definition),
+                tools: exposure.budgetDefinitions(modelToolDefinitions(for: startingAgent)),
                 policy: configuration.contextCompactionPolicy,
                 force: configuration.forceContextCompaction,
                 configuration: configuration,
@@ -254,12 +263,15 @@ public final class AgentRunner: AgentRunning, Sendable {
                 newItems: &newItems,
                 events: events
             )
+            exposure.restoreHostedTools(from: allItems)
 
             let result = try await continueExecution(
                 runID: runID,
                 traceID: traceID,
                 trace: trace,
                 agent: startingAgent,
+                exposure: exposure,
+                allowPendingCallsFromHost: true,
                 context: context,
                 session: session,
                 configuration: configuration,
@@ -291,7 +303,7 @@ public final class AgentRunner: AgentRunning, Sendable {
 
     private func executeResumedRun<Context: Sendable, Output: Sendable>(
         agent: AgentDefinition<Context, Output>,
-        state: RunState,
+        state requestedState: RunState,
         decisions: [UUID: ApprovalDecision],
         context: Context,
         session: any AgentSession,
@@ -299,20 +311,19 @@ public final class AgentRunner: AgentRunning, Sendable {
         events: AsyncThrowingStream<AgentRunEvent, Error>.Continuation
     ) async throws -> RunResult<Output> {
         try validate(agent: agent, configuration: configuration)
-        guard let activeAgent = agent.resolvingAgent(id: state.currentAgentID) else {
-            throw AgentError.approvalStateInvalid
-        }
-        try validate(agent: activeAgent, configuration: configuration)
-        guard state.schemaVersion == RunState.currentSchemaVersion,
+        guard requestedState.schemaVersion == RunState.currentSchemaVersion,
+              requestedState.sessionID == session.id,
+              let state = try await loadRunState(from: session),
+              state.runID == requestedState.runID,
+              state.schemaVersion == requestedState.schemaVersion,
               state.sessionID == session.id,
               !state.interruptions.isEmpty else {
             throw AgentError.approvalStateInvalid
         }
-        guard let storedState = try await loadRunState(from: session),
-              storedState.runID == state.runID,
-              storedState.schemaVersion == state.schemaVersion else {
+        guard let activeAgent = agent.resolvingAgent(id: state.currentAgentID) else {
             throw AgentError.approvalStateInvalid
         }
+        try validate(agent: activeAgent, configuration: configuration)
 
         let interruptionsByID = Dictionary(
             uniqueKeysWithValues: state.interruptions.map { ($0.id, $0) }
@@ -348,6 +359,12 @@ public final class AgentRunner: AgentRunning, Sendable {
                 traceID: state.traceID,
                 trace: trace,
                 agent: activeAgent,
+                exposure: toolExposure(
+                    for: activeAgent,
+                    loadedToolNames: state.loadedToolNames ?? [],
+                    initiallyAvailableToolNames: state.initiallyAvailableToolNames ?? []
+                ),
+                allowPendingCallsFromHost: state.turn == 0 || state.loadedToolNames == nil,
                 context: context,
                 session: session,
                 configuration: configuration,
@@ -384,6 +401,8 @@ public final class AgentRunner: AgentRunning, Sendable {
         traceID: UUID,
         trace: AgentRunTrace,
         agent: AgentDefinition<Context, Output>,
+        exposure initialExposure: ToolExposure,
+        allowPendingCallsFromHost: Bool,
         context: Context,
         session: any AgentSession,
         configuration: RunConfiguration,
@@ -399,12 +418,15 @@ public final class AgentRunner: AgentRunning, Sendable {
         events: AsyncThrowingStream<AgentRunEvent, Error>.Continuation
     ) async throws -> RunResult<Output> {
         var currentAgent = agent
+        var exposure = initialExposure
         var allItems = initialItems
         var newItems = initialNewItems
         var rawResponses = initialResponses
         var usage = initialUsage
         var guardrailResults = initialGuardrailResults
         var turnCount = completedTurnCount
+        var budgetedToolNames: Set<String>? = completedTurnCount > 0 && !exposure.loadedToolNames.isEmpty
+            ? nil : exposure.loadedToolNames
 
         if !pendingCalls.isEmpty,
            let interruption = try await processToolCalls(
@@ -413,6 +435,8 @@ public final class AgentRunner: AgentRunning, Sendable {
                traceID: traceID,
                trace: trace,
                agent: currentAgent,
+               exposure: &exposure,
+               allowCallsFromHost: allowPendingCallsFromHost,
                context: context,
                session: session,
                configuration: configuration,
@@ -442,6 +466,24 @@ public final class AgentRunner: AgentRunning, Sendable {
 
         while turnCount < configuration.maxTurns {
             try Task.checkCancellation()
+            if let policy = configuration.contextCompactionPolicy,
+               budgetedToolNames != exposure.loadedToolNames {
+                try await compactHistoryIfNeeded(
+                    runID: runID,
+                    agentID: currentAgent.id,
+                    model: currentAgent.model,
+                    tools: exposure.budgetDefinitions(modelToolDefinitions(for: currentAgent)),
+                    policy: policy,
+                    force: false,
+                    configuration: configuration,
+                    trace: trace,
+                    allItems: &allItems,
+                    newItems: &newItems,
+                    events: events
+                )
+                exposure.restoreHostedTools(from: allItems)
+                budgetedToolNames = exposure.loadedToolNames
+            }
             turnCount += 1
             events.yield(.modelStarted(ModelRequestSnapshot(
                 turn: turnCount,
@@ -470,9 +512,9 @@ public final class AgentRunner: AgentRunning, Sendable {
                         agentID: currentAgent.id,
                         model: currentAgent.model,
                         items: allItems,
-                        tools: currentAgent.tools.map(\.definition)
-                            + currentAgent.handoffs.map(\.toolDefinition),
-                        outputSchema: currentAgent.outputSchema
+                        tools: exposure.requestDefinitions(modelToolDefinitions(for: currentAgent)),
+                        outputSchema: currentAgent.outputSchema,
+                        deferredToolNamespaces: exposure.hostedNamespaces
                     ),
                     configuration: configuration,
                     trace: trace,
@@ -502,6 +544,12 @@ public final class AgentRunner: AgentRunning, Sendable {
                 allItems.append(output)
                 newItems.append(output)
             }
+            let previouslyLoaded = exposure.loadedToolNames
+            exposure.recordHostedOutput(response.responseOutput)
+            if response.toolCalls.isEmpty, response.content.isEmpty,
+               previouslyLoaded != exposure.loadedToolNames {
+                continue
+            }
 
             let assistant = AgentItem.message(AgentMessageItem(
                 role: .assistant,
@@ -525,6 +573,7 @@ public final class AgentRunner: AgentRunning, Sendable {
             ) {
                 currentAgent = target
                 try validate(agent: currentAgent, configuration: configuration)
+                exposure = toolExposure(for: currentAgent)
                 continue
             }
 
@@ -571,6 +620,7 @@ public final class AgentRunner: AgentRunning, Sendable {
                 traceID: traceID,
                 trace: trace,
                 agent: currentAgent,
+                exposure: &exposure,
                 context: context,
                 session: session,
                 configuration: configuration,
@@ -613,6 +663,8 @@ public final class AgentRunner: AgentRunning, Sendable {
         traceID: UUID,
         trace: AgentRunTrace,
         agent: AgentDefinition<Context, Output>,
+        exposure: inout ToolExposure,
+        allowCallsFromHost: Bool = false,
         context: Context,
         session: any AgentSession,
         configuration: RunConfiguration,
@@ -629,6 +681,12 @@ public final class AgentRunner: AgentRunning, Sendable {
     ) async throws -> PendingInterruption? {
         var unresolved: [AgentInterruption] = []
         var guardrailApprovalSummaries: [String: String] = [:]
+        // Calls in the same model response share the exposure it had before local discovery.
+        let batchExposure = exposure
+        func availableTool(for call: ToolCallItem) -> AnyAgentTool<Context>? {
+            guard allowCallsFromHost || batchExposure.permits(call) else { return nil }
+            return agent.tools.first { $0.definition.name == call.name }
+        }
         let guardrailContext = AgentGuardrailContext(
             runID: runID,
             sessionID: session.id,
@@ -636,7 +694,7 @@ public final class AgentRunner: AgentRunning, Sendable {
             context: context
         )
         for call in calls {
-            guard let tool = agent.tools.first(where: { $0.definition.name == call.name }) else {
+            guard let tool = availableTool(for: call) else {
                 continue
             }
             var requiresApproval = try await tool.requiresApproval(arguments: call.arguments)
@@ -702,7 +760,10 @@ public final class AgentRunner: AgentRunning, Sendable {
                 usage: usage,
                 guardrailResults: guardrailResults,
                 traceID: traceID,
-                sessionID: session.id
+                sessionID: session.id,
+                loadedToolNames: allowCallsFromHost && turn > 0 ? nil : exposure.loadedToolNames,
+                initiallyAvailableToolNames: exposure.initiallyAvailableToolNames.isEmpty
+                    ? nil : exposure.initiallyAvailableToolNames
             )
             try await persistInterrupted(items: allItems, state: state, session: session)
             for interruption in unresolved {
@@ -727,7 +788,8 @@ public final class AgentRunner: AgentRunning, Sendable {
         }
         let executableCalls = calls.filter { rejectionReasons[$0.id] == nil }
         var observationImages: [String] = []
-        if canRunInParallel(executableCalls, tools: agent.tools, configuration: configuration) {
+        if executableCalls.allSatisfy({ availableTool(for: $0) != nil }),
+           canRunInParallel(executableCalls, tools: agent.tools, configuration: configuration) {
             for call in executableCalls { events.yield(.toolCallStarted(call)) }
             var indexedResults: [(Int, ToolResultItem)] = []
             let batchSize = min(configuration.maximumConcurrentTools, executableCalls.count)
@@ -806,12 +868,19 @@ public final class AgentRunner: AgentRunning, Sendable {
                     )
                     continue
                 }
-                guard let tool = agent.tools.first(where: { $0.definition.name == call.name }) else {
+                if call.name == ToolExposure.discoveryName, call.namespace == nil,
+                   batchExposure.hasLocalDiscovery {
+                    events.yield(.toolCallStarted(call))
+                    let result = exposure.discover(call)
+                    appendToolResult(result, allItems: &allItems, newItems: &newItems, events: events)
+                    continue
+                }
+                guard let tool = availableTool(for: call) else {
                     appendToolResult(
                         ToolResultItem(
                             toolCallID: call.id,
                             toolName: call.name,
-                            content: AgentError.toolUnavailable(call.name).localizedDescription,
+                            content: unavailableToolMessage(for: call, agent: agent, exposure: batchExposure),
                             isError: true
                         ),
                         allItems: &allItems,
@@ -859,12 +928,15 @@ public final class AgentRunner: AgentRunning, Sendable {
             newItems.append(observation)
         }
 
-        if calls.contains(where: { $0.name == AgentRuntimeToolName.compactContext }) {
+        let forceCompaction = calls.contains {
+            $0.name == AgentRuntimeToolName.compactContext && availableTool(for: $0) != nil
+        }
+        if forceCompaction {
             try await compactHistoryIfNeeded(
                 runID: runID,
                 agentID: agent.id,
                 model: agent.model,
-                tools: agent.tools.map(\.definition),
+                tools: exposure.budgetDefinitions(modelToolDefinitions(for: agent)),
                 policy: configuration.contextCompactionPolicy ?? .standard,
                 force: true,
                 configuration: configuration,
@@ -873,6 +945,7 @@ public final class AgentRunner: AgentRunning, Sendable {
                 newItems: &newItems,
                 events: events
             )
+            exposure.restoreHostedTools(from: allItems)
         }
         return nil
     }
@@ -907,6 +980,14 @@ public final class AgentRunner: AgentRunning, Sendable {
         ), let system = messages.first(where: { $0.role == .system && $0.contextKind == nil }) else {
             return
         }
+        let recentTurnCount = plan.recentMessages.filter {
+            $0.role == .user && $0.contextKind != .desktopObservation
+        }.count
+        let userTurns = allItems.indices.filter {
+            guard case .message(let message) = allItems[$0] else { return false }
+            return message.role == .user && message.contextKind != .desktopObservation
+        }
+        guard let recentStart = userTurns.suffix(recentTurnCount).first else { return }
 
         events.yield(.contextCompactionStarted)
         let compactionSpan = await trace.startChild(
@@ -958,7 +1039,7 @@ public final class AgentRunner: AgentRunning, Sendable {
                 summary: response.content,
                 summarizedItemCount: plan.messagesToSummarize.count
             )
-            let structuralItems = allItems.filter { item in
+            let earlierStructuralItems = allItems[..<recentStart].filter { item in
                 switch item {
                 case .handoff, .guardrail, .approval:
                     return true
@@ -966,10 +1047,14 @@ public final class AgentRunner: AgentRunning, Sendable {
                     return false
                 }
             }
-            allItems = AgentItemLegacyCodec.items(from: compactedMessages).map { item in
+            let summaryItems: [AgentItem] = AgentItemLegacyCodec.items(
+                from: Array(compactedMessages.prefix(2))
+            ).map { item in
                 if case .compaction = item { return .compaction(compaction) }
                 return item
-            } + structuralItems
+            }
+            // Preserve the retained tool call IDs, namespaces, and hosted search outputs in wire order.
+            allItems = summaryItems + earlierStructuralItems + Array(allItems[recentStart...])
             newItems.append(.compaction(compaction))
             let event = CompactionEvent(
                 summarizedItemCount: plan.messagesToSummarize.count,
@@ -1240,6 +1325,43 @@ public final class AgentRunner: AgentRunning, Sendable {
                 .unsupportedCapability("当前 Provider 不支持 JSON Schema 结构化输出")
             )
         }
+        try ToolNamespace.validate(
+            agent.toolNamespaces,
+            toolNames: agent.tools.map { $0.definition.name },
+            reservedNames: agent.handoffs.map(\.toolName)
+        )
+    }
+
+    private func modelToolDefinitions<Context: Sendable, Output: Sendable>(
+        for agent: AgentDefinition<Context, Output>
+    ) -> [ToolDefinition] {
+        agent.tools.map(\.definition) + agent.handoffs.map(\.toolDefinition)
+    }
+
+    private func toolExposure<Context: Sendable, Output: Sendable>(
+        for agent: AgentDefinition<Context, Output>,
+        loadedToolNames: Set<String> = [],
+        initiallyAvailableToolNames: Set<String> = []
+    ) -> ToolExposure {
+        ToolExposure(
+            namespaces: agent.toolNamespaces,
+            supportsHostedSearch: provider.supportsHostedToolSearch(for: agent.model),
+            loadedToolNames: loadedToolNames,
+            initiallyAvailableToolNames: initiallyAvailableToolNames
+        )
+    }
+
+    private func unavailableToolMessage<Context: Sendable, Output: Sendable>(
+        for call: ToolCallItem,
+        agent: AgentDefinition<Context, Output>,
+        exposure: ToolExposure
+    ) -> String {
+        let message = AgentError.toolUnavailable(call.name).localizedDescription
+        guard let namespace = agent.toolNamespaces.first(where: { $0.toolNames.contains(call.name) }) else {
+            return message
+        }
+        let searchTool = exposure.usesHostedSearch ? "tool_search" : ToolExposure.discoveryName
+        return "\(message)。请用 \(searchTool) 加载工具组 \(namespace.name)，再调用函数。"
     }
 
     private func emitStart<Context: Sendable, Output: Sendable>(
@@ -1303,7 +1425,8 @@ public final class AgentRunner: AgentRunning, Sendable {
         events: AsyncThrowingStream<AgentRunEvent, Error>.Continuation
     ) async throws -> AgentDefinition<Context, Output>? {
         let matches = calls.compactMap { call -> (ToolCallItem, AgentHandoff<Context, Output>)? in
-            guard let handoff = source.handoffs.first(where: { $0.toolName == call.name }) else {
+            guard call.namespace == nil,
+                  let handoff = source.handoffs.first(where: { $0.toolName == call.name }) else {
                 return nil
             }
             return (call, handoff)

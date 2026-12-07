@@ -170,6 +170,42 @@ struct AgentFoundationTests {
         #expect(names.contains("run_configured_action"))
     }
 
+    @Test @MainActor
+    func runtimeOmitsDeferredToolsUntilDiscoveredOrExplicitlyAttached() async throws {
+        let client = FakeModelClient()
+        client.responses = [
+            AgentModelResponse(content: "", toolCalls: [
+                AgentToolCall(
+                    id: "discover-documents", name: "discover_tools", arguments: #"{"namespace":"file_changes"}"#
+                )
+            ]),
+            AgentModelResponse(content: "已加载", toolCalls: []),
+            AgentModelResponse(content: "知道了", toolCalls: [])
+        ]
+        let runtime = AgentRuntime(apiManager: client, registry: .standard(), systemPromptProvider: { "system" })
+
+        await runToCompletion(runtime) { runtime.send("可以生成哪些文件？") }
+        await runToCompletion(runtime) {
+            runtime.send(
+                "先介绍这个工具",
+                explicitInvocation: AgentInvocation(kind: .tool, name: "write_document")
+            )
+        }
+
+        let first = try #require(client.requestedToolNames.first)
+        #expect(first.count == 12)
+        #expect(first.contains("discover_tools"))
+        #expect(first.contains("get_current_datetime"))
+        #expect(!first.contains("write_document"))
+        let discovered = try #require(client.requestedToolNames.dropFirst().first)
+        #expect(discovered.contains("write_document"))
+        #expect(discovered.contains("copy_file"))
+        #expect(!discovered.contains("perform_ui_action"))
+        let attached = try #require(client.requestedToolNames.dropFirst(2).first)
+        #expect(attached.contains("write_document"))
+        #expect(!attached.contains("copy_file"))
+    }
+
     @Test
     func invocationParserRecognizesAndRemovesOnlyValidLeadingTokens() {
         let options = [

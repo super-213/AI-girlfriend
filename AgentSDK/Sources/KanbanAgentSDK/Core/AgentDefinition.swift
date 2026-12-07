@@ -78,6 +78,7 @@ public struct AgentDefinition<Context: Sendable, Output: Sendable>: Sendable {
     public let instructions: AgentInstructions<Context>
     public let model: AgentModelConfiguration
     public let tools: [AnyAgentTool<Context>]
+    public let toolNamespaces: [ToolNamespace]
     public let handoffs: [AgentHandoff<Context, Output>]
     public let inputGuardrails: [AnyInputGuardrail<Context>]
     public let outputGuardrails: [AnyOutputGuardrail<Context, Output>]
@@ -91,6 +92,7 @@ public struct AgentDefinition<Context: Sendable, Output: Sendable>: Sendable {
         instructions: AgentInstructions<Context>,
         model: AgentModelConfiguration = AgentModelConfiguration(),
         tools: [AnyAgentTool<Context>] = [],
+        toolNamespaces: [ToolNamespace] = [],
         handoffs: [AgentHandoff<Context, Output>] = [],
         inputGuardrails: [AnyInputGuardrail<Context>] = [],
         outputGuardrails: [AnyOutputGuardrail<Context, Output>] = [],
@@ -103,6 +105,7 @@ public struct AgentDefinition<Context: Sendable, Output: Sendable>: Sendable {
         self.instructions = instructions
         self.model = model
         self.tools = tools
+        self.toolNamespaces = toolNamespaces
         self.handoffs = handoffs
         self.inputGuardrails = inputGuardrails
         self.outputGuardrails = outputGuardrails
@@ -119,6 +122,7 @@ public extension AgentDefinition where Output == String {
         instructions: AgentInstructions<Context>,
         model: AgentModelConfiguration = AgentModelConfiguration(),
         tools: [AnyAgentTool<Context>] = [],
+        toolNamespaces: [ToolNamespace] = [],
         handoffs: [AgentHandoff<Context, String>] = [],
         inputGuardrails: [AnyInputGuardrail<Context>] = [],
         outputGuardrails: [AnyOutputGuardrail<Context, String>] = [],
@@ -131,6 +135,7 @@ public extension AgentDefinition where Output == String {
             instructions: instructions,
             model: model,
             tools: tools,
+            toolNamespaces: toolNamespaces,
             handoffs: handoffs,
             inputGuardrails: inputGuardrails,
             outputGuardrails: outputGuardrails,

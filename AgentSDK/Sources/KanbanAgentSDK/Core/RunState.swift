@@ -18,6 +18,9 @@ public struct RunState: Codable, Equatable, Sendable {
     public let guardrailResults: [GuardrailResult]
     public let traceID: UUID
     public let sessionID: String
+    /// Nil for runs saved before tool discovery tracked the exposed definitions.
+    public let loadedToolNames: Set<String>?
+    public let initiallyAvailableToolNames: Set<String>?
 
     public init(
         schemaVersion: Int = RunState.currentSchemaVersion,
@@ -34,7 +37,9 @@ public struct RunState: Codable, Equatable, Sendable {
         usage: AgentUsage = .zero,
         guardrailResults: [GuardrailResult] = [],
         traceID: UUID,
-        sessionID: String
+        sessionID: String,
+        loadedToolNames: Set<String>? = nil,
+        initiallyAvailableToolNames: Set<String>? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.runID = runID
@@ -51,13 +56,15 @@ public struct RunState: Codable, Equatable, Sendable {
         self.guardrailResults = guardrailResults
         self.traceID = traceID
         self.sessionID = sessionID
+        self.loadedToolNames = loadedToolNames
+        self.initiallyAvailableToolNames = initiallyAvailableToolNames
     }
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, runID, currentAgentID, turn, completedItems
         case pendingToolCalls, interruptions, approvalResolutionsByToolCallID
         case contextCompaction, providerContinuationID, rawResponses, usage, guardrailResults
-        case traceID, sessionID
+        case traceID, sessionID, loadedToolNames, initiallyAvailableToolNames
     }
 
     public init(from decoder: Decoder) throws {
@@ -92,5 +99,10 @@ public struct RunState: Codable, Equatable, Sendable {
         ) ?? []
         traceID = try container.decode(UUID.self, forKey: .traceID)
         sessionID = try container.decode(String.self, forKey: .sessionID)
+        loadedToolNames = try container.decodeIfPresent(Set<String>.self, forKey: .loadedToolNames)
+        initiallyAvailableToolNames = try container.decodeIfPresent(
+            Set<String>.self,
+            forKey: .initiallyAvailableToolNames
+        )
     }
 }

@@ -215,6 +215,7 @@ struct RunConfiguredActionArguments: Codable, Sendable {
 @MainActor
 final class AgentToolRegistry {
     private var typedToolsByName: [String: AnyAgentTool<AppAgentContext>] = [:]
+    private(set) var toolNamespaces: [ToolNamespace] = []
 
     var definitions: [AgentToolDefinition] {
         let typed = typedToolsByName.values.map { tool in
@@ -341,6 +342,39 @@ final class AgentToolRegistry {
             behavior: .dynamicExternalSideEffect
         )
         registry.registerLegacy(GetCodexTaskStatusTool(), arguments: EmptyToolArguments.self)
+        registry.toolNamespaces = [
+            ToolNamespace(
+                name: "file_changes",
+                description: "生成 PDF、Word、Excel、PPT 和文本文件，复制、移动文件，预览变更计划或撤销文件操作。",
+                toolNames: [
+                    "write_document", "write_text_file", "copy_file", "move_file",
+                    "present_action_plan", "undo_last_file_operation"
+                ]
+            ),
+            ToolNamespace(
+                name: "knowledge_base",
+                description: "列出、检索外置知识库，或将文本和文档加入知识库。",
+                toolNames: ["list_knowledge_bases", "search_knowledge_base", "add_to_knowledge_base"]
+            ),
+            ToolNamespace(
+                name: "desktop_interaction",
+                description: "观察屏幕与辅助功能元素，操作窗口、菜单、按钮、鼠标、键盘和剪贴板。",
+                toolNames: ["observe_desktop", "perform_ui_action", "control_application"]
+            ),
+            ToolNamespace(
+                name: "system_workflows",
+                description: "查找和执行 macOS 快捷指令，运行 AppleScript 或受控命令。",
+                toolNames: ["list_shortcuts", "run_shortcut", "run_applescript", "run_command"]
+            ),
+            ToolNamespace(
+                name: "companion_workflows",
+                description: "查看或切换桌宠角色，查看或运行已配置的自动化和动作，查询 Codex 任务状态。",
+                toolNames: [
+                    "list_pet_characters", "switch_pet_character", "list_automations", "run_automation",
+                    "list_configured_actions", "run_configured_action", "get_codex_task_status"
+                ]
+            )
+        ]
         return registry
     }
 }

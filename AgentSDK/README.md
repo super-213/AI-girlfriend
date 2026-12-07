@@ -49,4 +49,21 @@ print(result.finalOutput ?? "")
 
 自定义工具可实现 `AgentTool` 并用 `AnyAgentTool` 注册；自定义模型可实现 `AgentModelProvider`。`run.events` 提供运行事件。遇到审批时，从 `result.interruptions` 取得请求、用 `result.resumableState` 保存状态，再用 `AgentRunner.resume` 和以请求 ID 为键的决定恢复。
 
+## 按需加载工具
+
+在 `AgentDefinition` 的 `toolNamespaces` 中按名称分组已注册的工具。例如，将 `list_orders` 和 `get_order` 放入同一个工具组：
+
+```swift
+ToolNamespace(
+    name: "orders",
+    description: "查询订单列表、详情和配送状态。",
+    toolNames: ["list_orders", "get_order"]
+)
+```
+
+未分组的工具从首轮起即可调用。宿主显式选中的工具可以通过 `AgentInput.initiallyAvailableToolNames` 在本次运行中立即提供。
+
+- 官方 OpenAI Responses 上支持 Tool Search 的模型使用托管搜索。HTTP 请求声明候选工具，模型按需加载 schema。已确认支持该功能的代理 endpoint 可在初始化 `OpenAIResponsesProvider` 时传入 `hostedToolSearch: true`。
+- 其他 Provider 使用普通函数 `discover_tools`。模型选择工具组后，SDK 在下一模型回合发送该组的完整定义，范围限于当前运行。
+
 在此目录运行 `swift test` 验证独立包。

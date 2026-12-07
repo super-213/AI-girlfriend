@@ -37,11 +37,13 @@ public struct ToolCallItem: Codable, Equatable, Sendable, Identifiable {
     public let id: String
     public let name: String
     public let arguments: String
+    public let namespace: String?
 
-    public init(id: String, name: String, arguments: String) {
+    public init(id: String, name: String, arguments: String, namespace: String? = nil) {
         self.id = id
         self.name = name
         self.arguments = arguments
+        self.namespace = namespace
     }
 }
 

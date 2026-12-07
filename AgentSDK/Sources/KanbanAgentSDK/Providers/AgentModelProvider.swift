@@ -6,6 +6,8 @@ public struct ModelRequest: Sendable {
     public let model: AgentModelConfiguration
     public let items: [AgentItem]
     public let tools: [ToolDefinition]
+    /// When using hosted search, these members are present in `tools` but are deferred.
+    public let deferredToolNamespaces: [ToolNamespace]
     public let outputSchema: AgentOutputSchema?
     public let purpose: AgentRequestPurpose
 
@@ -16,13 +18,15 @@ public struct ModelRequest: Sendable {
         items: [AgentItem],
         tools: [ToolDefinition],
         outputSchema: AgentOutputSchema? = nil,
-        purpose: AgentRequestPurpose = .conversation
+        purpose: AgentRequestPurpose = .conversation,
+        deferredToolNamespaces: [ToolNamespace] = []
     ) {
         self.runID = runID
         self.agentID = agentID
         self.model = model
         self.items = items
         self.tools = tools
+        self.deferredToolNamespaces = deferredToolNamespaces
         self.outputSchema = outputSchema
         self.purpose = purpose
     }
@@ -72,10 +76,12 @@ public protocol AgentModelProvider: Sendable {
     var id: String { get }
     var capabilities: ModelCapabilities { get }
 
+    func supportsHostedToolSearch(for model: AgentModelConfiguration) -> Bool
     func streamResponse(request: ModelRequest) -> AsyncThrowingStream<ModelStreamEvent, Error>
     func cancel(runID: UUID) async
 }
 
 public extension AgentModelProvider {
+    func supportsHostedToolSearch(for model: AgentModelConfiguration) -> Bool { false }
     func cancel(runID: UUID) async {}
 }

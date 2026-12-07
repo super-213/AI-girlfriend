@@ -57,12 +57,14 @@ struct OpenAIResponsesStreamParser: AgentStreamParser {
                 }
             case "function_call":
                 guard let name = item["name"] as? String else { continue }
+                let namespace = item["namespace"] as? String
                 calls.append(ToolCallItem(
                     id: item["call_id"] as? String
                         ?? item["id"] as? String
                         ?? "call-\(UUID().uuidString)",
                     name: name,
-                    arguments: item["arguments"] as? String ?? "{}"
+                    arguments: item["arguments"] as? String ?? "{}",
+                    namespace: namespace == "" ? nil : namespace
                 ))
             default:
                 continue
@@ -97,6 +99,8 @@ struct OpenAIResponsesProviderCodec: AgentProviderCodec {
         var instructions: [String] = []
         var input: [[String: Any]] = []
         var replayingModelOutput = false
+        let usesHostedSearch = !request.deferredToolNamespaces.isEmpty
+        var namespacesByCallID: [String: String] = [:]
         for item in request.items {
             switch item {
             case .message(let message):
@@ -124,27 +128,40 @@ struct OpenAIResponsesProviderCodec: AgentProviderCodec {
                     "content": content
                 ])
             case .responseOutput(let output):
-                input.append(contentsOf: try output.map { item in
-                    guard let object = item.foundationValue as? [String: Any] else {
+                input.append(contentsOf: try output.compactMap { item in
+                    guard var object = item.foundationValue as? [String: Any] else {
                         throw ModelProviderError.invalidResponse("Responses 历史输出项不是 JSON 对象")
+                    }
+                    if !usesHostedSearch {
+                        switch object["type"] as? String {
+                        case "tool_search_call", "tool_search_output": return nil
+                        case "function_call": object.removeValue(forKey: "namespace")
+                        default: break
+                        }
                     }
                     return object
                 })
                 replayingModelOutput = true
             case .toolCall(let call):
+                let namespace = usesHostedSearch ? call.namespace : nil
+                namespacesByCallID[call.id] = namespace
                 if replayingModelOutput { continue }
-                input.append([
+                var functionCall = [
                     "type": "function_call",
                     "call_id": call.id,
                     "name": call.name,
                     "arguments": call.arguments
-                ])
+                ]
+                functionCall["namespace"] = namespace
+                input.append(functionCall)
             case .toolResult(let result):
-                input.append([
+                var functionResult = [
                     "type": "function_call_output",
                     "call_id": result.toolCallID,
                     "output": result.content
-                ])
+                ]
+                functionResult["namespace"] = namespacesByCallID.removeValue(forKey: result.toolCallID)
+                input.append(functionResult)
                 replayingModelOutput = false
             case .compaction(let compaction):
                 input.append([
@@ -161,12 +178,12 @@ struct OpenAIResponsesProviderCodec: AgentProviderCodec {
             "model": AgentProviderWireSupport.modelID(request, fallback: configuration.model),
             "input": input,
             "stream": true,
-            "parallel_tool_calls": true,
+            "parallel_tool_calls": !usesHostedSearch,
             "store": false
         ]
         if !instructions.isEmpty { payload["instructions"] = instructions.joined(separator: "\n\n") }
-        if !request.tools.isEmpty {
-            payload["tools"] = request.tools.map(AgentProviderWireSupport.strictToolJSON)
+        if !request.tools.isEmpty || usesHostedSearch {
+            payload["tools"] = try wireTools(for: request)
             payload["tool_choice"] = "auto"
         }
         if let output = request.outputSchema {
@@ -188,6 +205,33 @@ struct OpenAIResponsesProviderCodec: AgentProviderCodec {
 
     func makeParser() -> any AgentStreamParser { OpenAIResponsesStreamParser() }
 
+    private func wireTools(for request: ModelRequest) throws -> [[String: Any]] {
+        let namespaces = request.deferredToolNamespaces
+        guard !namespaces.isEmpty else {
+            return request.tools.map(AgentProviderWireSupport.strictToolJSON)
+        }
+        try ToolNamespace.validate(namespaces, toolNames: request.tools.map(\.name), reservedNames: [])
+        let definitions = Dictionary(uniqueKeysWithValues: request.tools.map { ($0.name, $0) })
+        let deferredNames = Set(namespaces.flatMap(\.toolNames))
+        var tools = request.tools.filter { !deferredNames.contains($0.name) }
+            .map(AgentProviderWireSupport.strictToolJSON)
+        tools += namespaces.map { namespace in
+            [
+                "type": "namespace",
+                "name": namespace.name,
+                "description": namespace.description,
+                "tools": namespace.toolNames.compactMap { name -> [String: Any]? in
+                    guard let definition = definitions[name] else { return nil }
+                    var function = AgentProviderWireSupport.strictToolJSON(definition)
+                    function["defer_loading"] = true
+                    return function
+                }
+            ]
+        }
+        tools.append(["type": "tool_search"])
+        return tools
+    }
+
     private static func imageDataURL(path: String) -> String {
         let attachment = AgentImageAttachment(path: path)
         guard let base64 = attachment.base64Payload() else { return "" }
@@ -197,18 +241,36 @@ struct OpenAIResponsesProviderCodec: AgentProviderCodec {
 
 public struct OpenAIResponsesProvider: AgentModelProvider {
     private let base: HTTPAgentModelProvider
+    private let configuration: AgentProviderConfiguration
+    private let hostedToolSearch: Bool?
     public var id: String { base.id }
     public var capabilities: ModelCapabilities { base.capabilities }
 
     public init(
         configuration: AgentProviderConfiguration,
-        transport: any AgentHTTPTransport = URLSessionAgentHTTPTransport.shared
+        transport: any AgentHTTPTransport = URLSessionAgentHTTPTransport.shared,
+        hostedToolSearch: Bool? = nil
     ) {
+        self.configuration = configuration
+        self.hostedToolSearch = hostedToolSearch
         base = HTTPAgentModelProvider(
             configuration: configuration,
             codec: OpenAIResponsesProviderCodec(),
             transport: transport
         )
+    }
+
+    public func supportsHostedToolSearch(for model: AgentModelConfiguration) -> Bool {
+        if let hostedToolSearch { return hostedToolSearch }
+        guard configuration.endpoint.host?.lowercased() == "api.openai.com" else { return false }
+        let modelID = model.modelID == "default" ? configuration.model : model.modelID
+        guard modelID.hasPrefix("gpt-"),
+              let version = modelID.dropFirst(4).split(separator: "-").first else { return false }
+        let components = version.split(separator: ".", omittingEmptySubsequences: false)
+        guard (1...2).contains(components.count),
+              let major = Int(components[0]),
+              let minor = components.count == 2 ? Int(components[1]) : 0 else { return false }
+        return major > 5 || (major == 5 && minor >= 4)
     }
 
     public func streamResponse(request: ModelRequest) -> AsyncThrowingStream<ModelStreamEvent, Error> {
