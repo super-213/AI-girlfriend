@@ -39,17 +39,34 @@ enum ModelProvider: String, CaseIterable, Codable, Identifiable {
     }
 }
 
+enum OpenAICompatibleAPIFormat: String, CaseIterable, Codable, Identifiable {
+    case automatic
+    case chatCompletions
+    case responses
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .automatic: return "自动"
+        case .chatCompletions: return "Chat Completions"
+        case .responses: return "Responses"
+        }
+    }
+}
+
 struct ModelConfiguration: Codable, Identifiable, Equatable {
     var id: String
     var name: String
     var provider: String
     var aiModel: String
     var apiUrl: String
+    var apiFormat: OpenAICompatibleAPIFormat
     /// 仅供编辑和请求期间使用；Codable 持久化时不会编码此字段。
     var apiKey: String
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, provider, aiModel, apiUrl
+        case id, name, provider, aiModel, apiUrl, apiFormat
         case apiKey // 仅用于解码旧版明文数据。
     }
 
@@ -59,7 +76,8 @@ struct ModelConfiguration: Codable, Identifiable, Equatable {
         provider: String,
         aiModel: String,
         apiUrl: String,
-        apiKey: String
+        apiKey: String,
+        apiFormat: OpenAICompatibleAPIFormat = .automatic
     ) {
         self.id = id
         self.name = name
@@ -67,6 +85,7 @@ struct ModelConfiguration: Codable, Identifiable, Equatable {
         self.aiModel = aiModel
         self.apiUrl = apiUrl
         self.apiKey = apiKey
+        self.apiFormat = apiFormat
     }
 
     init(from decoder: Decoder) throws {
@@ -77,6 +96,7 @@ struct ModelConfiguration: Codable, Identifiable, Equatable {
         aiModel = try container.decode(String.self, forKey: .aiModel)
         apiUrl = try container.decode(String.self, forKey: .apiUrl)
         apiKey = try container.decodeIfPresent(String.self, forKey: .apiKey) ?? ""
+        apiFormat = (try? container.decode(OpenAICompatibleAPIFormat.self, forKey: .apiFormat)) ?? .automatic
     }
 
     func encode(to encoder: Encoder) throws {
@@ -86,6 +106,9 @@ struct ModelConfiguration: Codable, Identifiable, Equatable {
         try container.encode(provider, forKey: .provider)
         try container.encode(aiModel, forKey: .aiModel)
         try container.encode(apiUrl, forKey: .apiUrl)
+        if apiFormat != .automatic {
+            try container.encode(apiFormat, forKey: .apiFormat)
+        }
     }
 
     var providerKind: ModelProvider {
@@ -94,9 +117,12 @@ struct ModelConfiguration: Codable, Identifiable, Equatable {
     }
 
     var connectionIdentifier: String {
-        [id, provider, aiModel, apiUrl]
+        var parts = [id, provider, aiModel, apiUrl]
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .joined(separator: "|")
+        if providerKind == .openAICompatible, apiFormat != .automatic {
+            parts.append(apiFormat.rawValue)
+        }
+        return parts.joined(separator: "|")
     }
 
     var legacyConnectionIdentifier: String {
@@ -292,6 +318,7 @@ struct ModelConfigurationLibrary: Equatable {
         var updated = legacyConfiguration.normalized()
         updated.id = library.configurations[index].id
         updated.name = library.configurations[index].name
+        updated.apiFormat = library.configurations[index].apiFormat
         library.configurations[index] = updated
         try library.save(to: defaults, keyStore: keyStore)
     }

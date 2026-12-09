@@ -356,20 +356,22 @@ struct AgentPhase78Tests {
         #expect(AgentProviderWireSupport.strictToolJSON(handoff.toolDefinition)["strict"] as? Bool == false)
     }
 
-    @Test
-    func statelessResponsesReplaysReasoningAndFunctionCallInOrder() async throws {
+    @Test(arguments: [false, true])
+    @MainActor
+    func responsesFromBaseURLReplaysReasoningAndFunctionCallInOrder(compatibleService: Bool) async throws {
         let transport = RecordingTransport(batches: [
             [#"data: {"type":"response.completed","response":{"id":"resp-1","output":[{"type":"reasoning","id":"rs_1","encrypted_content":"opaque","summary":[]},{"type":"function_call","id":"fc_1","call_id":"call-1","name":"read_value","arguments":"{\"value\":\"ok\"}"}]}}"#],
             [#"data: {"type":"response.completed","response":{"id":"resp-2","output":[{"type":"message","id":"msg_2","role":"assistant","content":[{"type":"output_text","text":"done"}]}]}}"#]
         ])
-        let provider = OpenAIResponsesProvider(
-            configuration: AgentProviderConfiguration(
-                id: "openai",
-                endpoint: URL(string: "https://api.openai.com/v1/responses")!,
-                model: "test-model"
-            ),
-            transport: transport
+        let profile = ModelConfiguration(
+            name: "OpenAI",
+            provider: ModelProvider.openAICompatible.rawValue,
+            aiModel: "gpt-6.2-sol",
+            apiUrl: compatibleService ? "https://example.test/proxy/v1" : "https://api.openai.com/v1",
+            apiKey: "test-key",
+            apiFormat: compatibleService ? .responses : .automatic
         )
+        let provider = APIManager(transport: transport).makeAgentModelProvider(for: profile)
         let counter = InvocationCounter()
         let agent = AgentDefinition<Void, String>(
             id: "reasoning-agent",
@@ -377,9 +379,7 @@ struct AgentPhase78Tests {
             instructions: .fixed("system"),
             tools: [AnyAgentTool(ReadTool(counter: counter))]
         )
-        let normalizedProvider = await MainActor.run {
-            ToolCallNormalizingModelProvider(base: provider) { $0 }
-        }
+        let normalizedProvider = ToolCallNormalizingModelProvider(base: provider) { $0 }
         let result = try await AgentRunner(provider: normalizedProvider).run(
             agent: agent,
             input: AgentInput("read"),
@@ -392,7 +392,10 @@ struct AgentPhase78Tests {
         #expect(await counter.value == 1)
         let requests = transport.requests()
         #expect(requests.count == 2)
+        let expectedEndpoint = profile.apiUrl + "/responses"
+        #expect(requests.allSatisfy { $0.url?.absoluteString == expectedEndpoint })
         let payload = try Self.body(requests[1])
+        #expect(payload["model"] as? String == "gpt-6.2-sol")
         let input = try #require(payload["input"] as? [[String: Any]])
         let types = input.compactMap { $0["type"] as? String }
         #expect(types == ["message", "reasoning", "function_call", "function_call_output"])
@@ -406,6 +409,40 @@ struct AgentPhase78Tests {
         }))
         let encodedHistory = try JSONEncoder().encode(result.history)
         #expect(try JSONDecoder().decode([AgentItem].self, from: encodedHistory) == result.history)
+    }
+
+    @Test(arguments: ["api.openai.com", "example.test"], [false, true])
+    @MainActor
+    func compatibleResponsesOmitsRootAnyOfForFunctionSchemas(host: String, deferred: Bool) throws {
+        let tool = try #require(AgentToolRegistry.standard().allTypedTools
+            .first { $0.definition.name == "add_to_knowledge_base" }?.definition)
+        let namespace = ToolNamespace(name: "knowledge", description: "Knowledge base", toolNames: [tool.name])
+        let request = try OpenAIResponsesProviderCodec().makeRequest(
+            ModelRequest(
+                runID: UUID(),
+                agentID: "contract-agent",
+                model: AgentModelConfiguration(),
+                items: [.message(AgentMessageItem(role: .user, content: "Index a document"))],
+                tools: [tool],
+                deferredToolNamespaces: deferred ? [namespace] : []
+            ),
+            configuration: AgentProviderConfiguration(
+                id: "openai",
+                endpoint: try #require(URL(string: "https://\(host)/v1/responses")),
+                model: "gpt-6.2-sol"
+            )
+        )
+        let tools = try #require(Self.body(request)["tools"] as? [[String: Any]])
+        let functions = deferred ? (tools.first?["tools"] as? [[String: Any]]) : tools
+        let function = try #require(functions?.first)
+        let parameters = try #require(function["parameters"] as? [String: Any])
+        #expect(function["name"] as? String == tool.name)
+        #expect(function["strict"] as? Bool == false)
+        #expect(parameters["type"] as? String == "object")
+        #expect(parameters["anyOf"] == nil)
+        #expect(throws: AgentError.self) {
+            try ToolArgumentValidator.validate("{}", definition: tool)
+        }
     }
 
     @Test

@@ -129,7 +129,7 @@ final class APIManager {
     func makeAgentModelProvider(for profile: ModelConfiguration) -> any AgentModelProvider {
         let kind = ModelProvider(rawValue: profile.provider.lowercased()) ?? .openAICompatible
         let endpoint = (kind == .openAICompatible
-            ? OpenAICompatibleURL.chatEndpoint(from: profile.apiUrl)
+            ? OpenAICompatibleURL.agentEndpoint(from: profile.apiUrl, model: profile.aiModel, format: profile.apiFormat)
             : URL(string: profile.apiUrl))
             ?? URL(string: "http://127.0.0.1/invalid")!
         let configuration = AgentProviderConfiguration(
@@ -144,7 +144,8 @@ final class APIManager {
         case .ollama:
             return OllamaChatProvider(configuration: configuration, transport: transport)
         case .openAICompatible:
-            if endpoint.path.lowercased().hasSuffix("/responses") {
+            if endpoint.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                .split(separator: "/").last?.lowercased() == "responses" {
                 return OpenAIResponsesProvider(configuration: configuration, transport: transport)
             }
             return OpenAICompatibleChatProvider(configuration: configuration, transport: transport)

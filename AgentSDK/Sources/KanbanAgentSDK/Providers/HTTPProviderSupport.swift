@@ -345,13 +345,8 @@ enum AgentProviderWireSupport {
         request.model.modelID == "default" ? fallback : request.model.modelID
     }
 
-    static func toolJSON(_ tool: ToolDefinition, endpoint: URL? = nil) -> [String: Any] {
-        var parameters = tool.parameters
-        if endpoint?.host?.lowercased() == "api.openai.com", case .object(var schema) = parameters {
-            // OpenAI Chat Completions rejects root anyOf. The original definition still validates tool calls locally.
-            schema.removeValue(forKey: "anyOf")
-            parameters = .object(schema)
-        }
+    static func toolJSON(_ tool: ToolDefinition, normalizeSchema: Bool = false) -> [String: Any] {
+        let parameters = normalizeSchema ? compatibleToolParameters(tool.parameters) : tool.parameters
         return [
             "type": "function",
             "function": [
@@ -363,13 +358,21 @@ enum AgentProviderWireSupport {
     }
 
     static func strictToolJSON(_ tool: ToolDefinition) -> [String: Any] {
-        [
+        let parameters = compatibleToolParameters(tool.parameters)
+        return [
             "type": "function",
             "name": tool.name,
             "description": tool.description,
-            "parameters": tool.parameters.foundationValue,
-            "strict": supportsStrictFunctionSchema(tool.parameters)
+            "parameters": parameters.foundationValue,
+            "strict": supportsStrictFunctionSchema(parameters)
         ]
+    }
+
+    private static func compatibleToolParameters(_ parameters: JSONValue) -> JSONValue {
+        guard case .object(var schema) = parameters else { return parameters }
+        // Strip root anyOf from the request copy. Local validation uses the original definition.
+        schema.removeValue(forKey: "anyOf")
+        return .object(schema)
     }
 
     private static func supportsStrictFunctionSchema(_ schema: JSONValue) -> Bool {

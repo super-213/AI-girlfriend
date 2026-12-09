@@ -66,6 +66,43 @@ struct ModelCatalogServiceTests {
     }
 
     @Test
+    func gpt62SolUsesResponsesOnlyForTheOfficialOpenAIEndpoint() {
+        let base = "https://api.openai.com/v1"
+        let chat = base + "/chat/completions"
+        let responses = base + "/responses"
+        let compatibleBase = "https://example.com/proxy/v1"
+        #expect(OpenAICompatibleURL.agentEndpoint(from: base, model: "gpt-6.2-sol")?.absoluteString == responses)
+        #expect(OpenAICompatibleURL.agentEndpoint(from: chat, model: "gpt-6.2-sol")?.absoluteString == responses)
+        #expect(OpenAICompatibleURL.agentEndpoint(from: responses, model: "gpt-6.2-sol")?.absoluteString == responses)
+        #expect(OpenAICompatibleURL.agentEndpoint(from: base, model: "gpt-4.1-mini")?.absoluteString == chat)
+        #expect(OpenAICompatibleURL.agentEndpoint(from: compatibleBase, model: "gpt-6.2-sol")?.absoluteString
+            == compatibleBase + "/chat/completions")
+    }
+
+    @Test
+    func explicitAPIFormatRoundTripsAndRoutesCompatibleServices() throws {
+        let base = "https://example.test/proxy/team%2Fchat/v1"
+        let chat = base + "/chat/completions"
+        let responses = base + "/responses"
+        var profile = configuration(.openAICompatible, url: base)
+        profile.aiModel = "compatible-model"
+        let previousData = try JSONEncoder().encode(profile)
+        let previous = try JSONDecoder().decode(ModelConfiguration.self, from: previousData)
+        #expect(previous.apiFormat == .automatic)
+
+        profile.apiFormat = .responses
+        let restored = try JSONDecoder().decode(ModelConfiguration.self, from: JSONEncoder().encode(profile))
+        #expect(restored == profile)
+        #expect(restored.connectionIdentifier != previous.connectionIdentifier)
+        #expect(OpenAICompatibleURL.agentEndpoint(from: base, model: profile.aiModel, format: restored.apiFormat)?
+            .absoluteString == responses)
+        #expect(OpenAICompatibleURL.agentEndpoint(from: chat, model: profile.aiModel, format: .responses)?
+            .absoluteString == responses)
+        #expect(OpenAICompatibleURL.agentEndpoint(from: responses, model: profile.aiModel, format: .chatCompletions)?
+            .absoluteString == chat)
+    }
+
+    @Test
     func standardModelsURLKeepsVersionPrefix() async throws {
         let config = configuration(.openAICompatible, url: "http://localhost:1234/v1/chat/completions")
         #expect(ModelCatalogService.catalogURLs(for: config).first?.absoluteString == "http://localhost:1234/v1/models")

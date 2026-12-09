@@ -380,6 +380,9 @@ private struct ModelConfigurationEditor: View {
                     }
 
                     addressField
+                    if configuration.providerKind == .openAICompatible {
+                        apiFormatField
+                    }
                     apiKeyField
 
                     labeledField("模型") {
@@ -527,33 +530,32 @@ private struct ModelConfigurationEditor: View {
         }
     }
 
-    @ViewBuilder
     private var addressField: some View {
-        if configuration.providerKind == .openAICompatible && !usesResponsesEndpoint {
-            labeledField("Base URL") {
-                TextField(urlPlaceholder, text: Binding(
-                    get: { OpenAICompatibleURL.baseURLString(from: configuration.apiUrl) },
-                    set: { configuration.apiUrl = OpenAICompatibleURL.baseURLString(from: $0) }
-                ))
+        labeledField("API 地址") {
+            TextField(urlPlaceholder, text: $configuration.apiUrl)
                 .textFieldStyle(.roundedBorder)
                 .focused(focusedField, equals: .apiUrl)
-
-                Text("可粘贴 Base URL 或完整的 /chat/completions 地址；程序会自动识别并补全请求路径。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-        } else {
-            labeledField("API 地址") {
-                TextField(urlPlaceholder, text: $configuration.apiUrl)
-                    .textFieldStyle(.roundedBorder)
-                    .focused(focusedField, equals: .apiUrl)
-            }
         }
     }
 
-    private var usesResponsesEndpoint: Bool {
-        configuration.providerKind == .openAICompatible
-            && URLComponents(string: configuration.apiUrl)?.path.lowercased().hasSuffix("/responses") == true
+    private var apiFormatField: some View {
+        labeledField("请求接口") {
+            Picker("请求接口", selection: $configuration.apiFormat) {
+                ForEach(OpenAICompatibleAPIFormat.allCases) { format in
+                    Text(format.displayName).tag(format)
+                }
+            }
+            .labelsHidden()
+            if let endpoint = OpenAICompatibleURL.agentEndpoint(
+                from: configuration.apiUrl,
+                model: configuration.aiModel,
+                format: configuration.apiFormat
+            ) {
+                Text("请求路径 \(endpoint.path)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
 
     private func loadModels() async {
@@ -647,7 +649,7 @@ private struct ModelConfigurationEditor: View {
         case .zhipu:
             return "使用智谱 Chat Completions 流式接口。"
         case .openAICompatible:
-            return "填写兼容服务的 Base URL，例如 https://example.com/v1。也可直接粘贴完整的 /chat/completions 地址。"
+            return "填写兼容服务的 Base URL 或完整接口地址，并选择服务支持的请求接口。"
         case .ollama:
             return "请先启动 Ollama 并下载对应模型，默认连接本机 11434 端口。"
         }

@@ -119,7 +119,7 @@ struct ChatCompletionProviderCodec: AgentProviderCodec {
         }
         if !request.tools.isEmpty {
             payload["tools"] = request.tools.map {
-                AgentProviderWireSupport.toolJSON($0, endpoint: configuration.endpoint)
+                AgentProviderWireSupport.toolJSON($0, normalizeSchema: flavor == .openAICompatible)
             }
             payload["tool_choice"] = "auto"
             if capabilities.supportsParallelTools { payload["parallel_tool_calls"] = true }

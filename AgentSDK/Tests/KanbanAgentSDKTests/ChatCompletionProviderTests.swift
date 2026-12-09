@@ -3,7 +3,7 @@ import XCTest
 @testable import KanbanAgentSDK
 
 final class ChatCompletionProviderTests: XCTestCase {
-    func testOpenAIChatOmitsRootAnyOfAndPreservesLocalValidation() throws {
+    func testCompatibleChatOmitsRootAnyOfAndPreservesLocalValidation() throws {
         let schemaData = Data("""
         {
           "type": "object",
@@ -28,16 +28,17 @@ final class ChatCompletionProviderTests: XCTestCase {
             items: [],
             tools: [tool]
         )
-        let codec = ChatCompletionProviderCodec(flavor: .openAICompatible)
         let originalParameters = try XCTUnwrap(tool.parameters.foundationValue as? [String: Any])
-        var openAIParameters = originalParameters
-        openAIParameters.removeValue(forKey: "anyOf")
+        var compatibleParameters = originalParameters
+        compatibleParameters.removeValue(forKey: "anyOf")
 
-        for (address, expectedParameters) in [
-            ("https://api.openai.com/v1/chat/completions", openAIParameters),
-            ("https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions", originalParameters)
+        for (address, flavor, expectedParameters) in [
+            ("https://api.openai.com/v1/chat/completions", ChatCompletionProviderCodec.Flavor.openAICompatible, compatibleParameters),
+            ("https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions", .openAICompatible, compatibleParameters),
+            ("https://open.bigmodel.cn/api/paas/v4/chat/completions", .zhipu, originalParameters)
         ] {
             let endpoint = try XCTUnwrap(URL(string: address))
+            let codec = ChatCompletionProviderCodec(flavor: flavor)
             let urlRequest = try codec.makeRequest(
                 request,
                 configuration: AgentProviderConfiguration(id: address, endpoint: endpoint, model: "test-model")
